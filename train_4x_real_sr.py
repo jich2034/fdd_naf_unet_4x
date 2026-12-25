@@ -97,7 +97,7 @@ class Downsample(nn.Module):
         return self.conv(x)
 
 class FFD_NAF_U_Net_SR_X2(nn.Module):
-    # 🌟 features のデフォルト値を2倍タスクでも完璧に「64」へ完全換装！
+    # 🌟 features のデフォルト値を2倍タスクでも完璧に「64」へ換装！
     def __init__(self, in_channels=3, out_channels=3, features=64):
         super().__init__()
         self.sf = 2  # 2倍超解像
@@ -129,7 +129,7 @@ class FFD_NAF_U_Net_SR_X2(nn.Module):
         self.dec_conv = nn.Conv2d(features * 2, features, kernel_size=1, bias=True)
         self.dec = nn.Sequential(*[LargeKernelBlock(features) for _ in range(2)])
 
-        # 🌟 テールの PixelShuffle の倍率を「4倍」に完全ロック！
+        # 🌟 テールの PixelShuffle の倍率を「4倍」にロック！
         # 24x24 の最終特徴マップを 4倍 することで、24 × 4 ＝ ジャスト「96x96」のGTサイズへ大復活！
         # 必要な出力チャンネル数： 3ch * (4^2) = 48チャンネル
         self.tail = nn.Sequential(
@@ -160,7 +160,7 @@ class FFD_NAF_U_Net_SR_X2(nn.Module):
 
         # 3. 出力層（4倍 PixelShuffle により、一気に 96x96 全面へ綺麗に復元！）
         out = self.tail(out)         
-        res_detail = self.shuffle(out) # [B, 3, 96, 96] ➔ 正解画像(GT)の 96x96 と完全シンクロ！
+        res_detail = self.shuffle(out) # [B, 3, 128, 128] ➔ 正解画像(GT)の 128x96 と完全シンクロ！
 
         # 4. 🌟【鉄壁のグローバルスキップ合流】
         # AIが弾き出してくれた res_detail の本物の最終形状(H, W)を直接ターゲットに指定して
@@ -303,6 +303,51 @@ class HybridSpectralLoss(nn.Module):
         gt_fft = torch.fft.rfft2(gt, norm='ortho')
         l_freq = torch.mean(torch.abs(pred_fft - gt_fft))
         return l_spa + self.fft_weight * l_freq
+
+class PyTorchSSIMLoss(nn.Module):
+    def __init__(self, window_size=11, sigma=1.5, channels=3):
+        super().__init__()
+        self.window_size = window_size
+        self.channels = channels
+        
+        # 提示コードの cv2.getGaussianKernel(11, 1.5) をPyTorchで再現
+        kernel = self._gaussian_kernel(window_size, sigma)
+        # 外積（np.outer）を計算して2Dガウシアンウィンドウを作成
+        window = kernel.unsqueeze(1) @ kernel.unsqueeze(0)
+        # PyTorchのconv2d用に形状を [channels, 1, H, W] に整形して登録
+        self.register_buffer('window', window.expand(channels, 1, window_size, window_size).contiguous())
+
+    def _gaussian_kernel(self, size, sigma):
+        coords = torch.arange(size, dtype=torch.float32) - (size - 1) / 2
+        kernel = torch.exp(-coords**2 / (2 * sigma**2))
+        return kernel / kernel.sum()
+
+    def forward(self, img1, img2):
+        """
+        img1, img2: [B, C, H, W] の PyTorch Tensor (データ範囲: 0.0 ~ 1.0)
+        """        
+        C1 = 0.01 ** 2
+        C2 = 0.03 ** 2
+        
+        # 提示コードの cv2.filter2D の挙動をグループ畳み込みで再現（パディングなし）
+        # ※ 提示コードの [5:-5, 5:-5] と全く同じサイズ縮小（valid）になります
+        mu1 = F.conv2d(img1, self.window, groups=self.channels)
+        mu2 = F.conv2d(img2, self.window, groups=self.channels)
+        
+        mu1_sq = mu1 ** 2
+        mu2_sq = mu2 ** 2
+        mu1_mu2 = mu1 * mu2
+        
+        sigma1_sq = F.conv2d(img1 ** 2, self.window, groups=self.channels) - mu1_sq
+        sigma2_sq = F.conv2d(img2 ** 2, self.window, groups=self.channels) - mu2_sq
+        #sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
+        sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
+
+
+        ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
+        
+        # ロスとして扱うため、1から引いて最小化できるようにする
+        return 1.0 - ssim_map.mean()
 
 # =====================================================================
 # 📈 5. 厳密なYチャンネル（輝度）PSNR・直交ロス計算関数 (MATLAB準拠)
@@ -489,7 +534,7 @@ class DIV2KH5Dataset(Dataset):
 # =====================================================================
 # 🔍 6. 128px版・倍率自動可変型 検証関数 (Kodak24生フォルダ直接読み込み対応)
 # =====================================================================
-def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_lpips=None):
+def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_perceptual=None):
 
     # 乱数状態の一時退避
     py_random_state = random.getstate()
@@ -603,8 +648,8 @@ def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda
             sr_lpips_norm = sr_lpips_in * 2.0 - 1.0
             gt_lpips_norm = gt_lpips_in * 2.0 - 1.0
             
-            loss_lpips = criterion_lpips(sr_lpips_norm, gt_lpips_norm).mean().item()
-            lpips_list.append(loss_lpips)
+            perceptual_loss = criterion_perceptual(sr_lpips_norm, gt_lpips_norm).mean().item()
+            lpips_list.append(perceptual_loss)
 
     # 【乱数の完全復元リレー】
     random.setstate(py_random_state)
@@ -636,9 +681,15 @@ class CustomMultiStepLR(_LRScheduler):
         count = bisect.bisect_right(self.milestones, self.last_epoch)
         return [base_lr * (self.gamma ** count) for base_lr in self.base_lrs]
 
+"""
 # ==========================================
-# 🏃 1. 訓練メインパイプライン（関数化）
+# 訓練メインパイプライン
+# テップ3での「画質」の注目
+#   ポイントステップ3が始まると、モデルは建物（レンガ・コンクリート）、植物（木の葉・芝生）、衣服の繊維といった、自然界や日常にある具体的な「凸凹の
+#   ディテール（高周波成分）」を劇的に描き直すようになります。学習が進むにつれて（特に最初のマイルストーンである28,000歩を越えたあたりから）、
+#   写真の「ザラッとしたリアルな空気感」が宿り始めます
 # ==========================================
+"""
 def main():
     """
     KAIR方式（完全イテレーション管理）
@@ -651,14 +702,18 @@ def main():
     accumulation_steps = virtual_batch_size // real_batch_size
 
     updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に完全固定
-    epochs = 750              # 総アップデート数 100,000回 (100回 × 1000エポック)
+    epochs = 400              # 総アップデート数 40,000回 (100回 × 400エポック)
     total_updates = epochs * updates_per_epoch
-    warmup_iters = 33 * updates_per_epoch       # 5,000回 (50エポック分)
+    warmup_iters = 0
+    base_lr = 3e-6 
+    lambda_L1 = 0.85
+    lambda_ssim = 0.1
+    lambda_lpips = 0.05
 
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    suffix = "flickr2k" if is_transfer_learning else "div2k"
+    suffix = "ost" if is_transfer_learning else "div2k"
     checkpoint_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_latest.pth")
     best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_best.pth")
 
@@ -669,42 +724,31 @@ def main():
     model = FFD_NAF_U_Net_SR_X4().to(device)
     criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
     # 🌟 LPIPS追加：VGGバックボーンのLPIPS評価器を生成（評価モード、GPUへ）
-    criterion_lpips = lpips.LPIPS(net='vgg').to(device).eval()
+    criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
+    criterion_ssim = PyTorchSSIMLoss(window_size=11).to(device)
 
-    # ベースとなるオプティマイザ (初期LRを本振りの1/10である 3e-5 に設定)
-    optimizer = optim.AdamW(model.parameters(), lr=3e-5, weight_decay=1e-4)
-
-    # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
-    # 100,000アップデートに対して、[6万歩, 9万歩, 9.5万歩] で落とします。
     milestones_iters = [
-        int(total_updates * 0.30),  # 50%（3.2万回）: 3e-4 ➔ 3e-5（大まかなノイズ除去の完成）！
-        int(total_updates * 0.75),  # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
-        int(total_updates * 0.90)   # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
+        int(total_updates * 0.70),  # 70%（2.8万回）: 3e-6 ➔ 3e-7
+        int(total_updates * 0.90)   # 90%（3.6万回）: 3e-7 ➔ 3e-8（完全な収束）
     ]
 
-    # 直交化を完全に停止するアップデート回数（95,000更新目にロック）
+    # 直交化を完全に停止するアップデート回数（最初のマイルストーンでロック）
     orth_stop_updates = milestones_iters[0]
 
-    # ウォームアップ(1,000回更新で 3e-6 から 3e-5 へ立ち上げ)
-    scheduler_wu = lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_iters)
+    # オプティマイザ
+    optimizer = optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
 
-    # メインの MultiStepLR (マイルストーンをウォームアップ分シフト)
-    scheduler_main = CustomMultiStepLR(
+    # 💡 ウォームアップは不要なので、直接メインの MultiStepLR を適用
+    scheduler = CustomMultiStepLR(
         optimizer, 
-        milestones=[m_iter - warmup_iters for m_iter in milestones_iters], 
+        milestones=milestones_iters, 
         gamma=0.1
-    )
-    # 合体（1,000イテレーション目でロック)
-    scheduler = lr_scheduler.SequentialLR(
-        optimizer, 
-        schedulers=[scheduler_wu, scheduler_main], 
-        milestones=[warmup_iters]
     )
 
     if is_resume:
         # パターン1: 完全な続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_r200_flickr_1_4_p128.h5", upscale_factor=upscale_factor)
-        print(f"🌱 【フェーズ2】DIV2K+Flicker2K (x{upscale_factor}超解像) 学習を開始します。")
+        dataset = DIV2KH5Dataset(h5_path="E:/datasets/final_ost_texture_blend_p128.h5", upscale_factor=upscale_factor)
+        print(f"🌱 ステップ3専用データセット (x{upscale_factor}超解像) 学習を開始します。")
         if os.path.exists(checkpoint_path):
             print(f"🔄 中断データ(Resume)を検出しました。完全復元を開始します: {checkpoint_path}")
             checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -720,15 +764,25 @@ def main():
 
     elif is_transfer_learning:
         # パターン2: 前フェーズからの引き継ぎ（モデルの重みだけを一番最初にロード）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_r200_flickr_1_4_p128.h5", upscale_factor=upscale_factor)
-        model_load_path = os.path.join(checkpoint_dir, "naflk_sr_div2k_final.pth")
+        dataset = DIV2KH5Dataset(h5_path="E:/datasets/final_ost_texture_blend_p128.h5", upscale_factor=upscale_factor)
+        model_load_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_flickr2k_best.pth")
+        
         if os.path.exists(model_load_path):
-            print(f"📦 先ほど完走したフェーズ1の最終重みを完全ロードしました: {model_load_path}")
-            model.load_state_dict(torch.load(model_load_path, map_location=device))
+            print(f"ステップ2の重みを確定・コピーロードしました: {model_load_path}")
+            
+            # 💡【修正】一度チェックポイントとして辞書を読み込む
+            checkpoint = torch.load(model_load_path, map_location=device)
+            
+            # 💡【修正】辞書から 'model_state_dict' を安全に抽出してモデルに流し込む
+            if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+                model.load_state_dict(checkpoint['model_state_dict'])
+            else:
+                model.load_state_dict(checkpoint) # 素の重みだった場合の保険
+                
         else:
             raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
-        print(f"🔄 【フェーズ2】DIV2K+Flicker2K (x{upscale_factor}超解像) 転移学習を開始します。")
-        base_lr = 3e-5
+            
+        print(f"🔄 ステップ3 OSTと汎用ブレンド (x{upscale_factor}超解像) 転移学習を開始します。")
         start_epoch = 1
         best_lpips = float('inf')
     else:
@@ -738,7 +792,6 @@ def main():
         #dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
         #dataset = torch.utils.data.ConcatDataset([div2k_dataset, flickr_lite_dataset])
         print(f"🌱 【フェーズ1】DF2K (x{upscale_factor}超解像) スクラッチ学習を開始します。")
-        base_lr = 3e-4
         start_epoch = 1
         best_lpips = float('inf')
 
@@ -753,7 +806,7 @@ def main():
     val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Kodak24', '*.png')))
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/mix2k')
+    writer = SummaryWriter('runs/ost')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -782,23 +835,26 @@ def main():
             output = model(img_lq)
             base_loss = criterion_L1(output, img_gt)
             running_loss += base_loss.item()
-            lambda_l1 = 1.0
-            is_lpips_phase = (warmup_iters < global_update_count)
+
+            is_ssim_phase = True
+            if is_ssim_phase:
+                ssim_loss = criterion_ssim(output, img_gt)
+            else:
+                ssim_loss = torch.tensor(0.0, device=device)
+
+            is_lpips_phase = True
             if is_lpips_phase:
                 out_lpips = output * 2.0 - 1.0
                 gt_lpips = img_gt * 2.0 - 1.0
 
-                loss_lpips = criterion_lpips(out_lpips, gt_lpips).mean()
-                lambda_lpips = 0.05  # 効きすぎる場合は 0.2〜0.5 の間で微調整してください
-                running_lpips_sum += loss_lpips.item()
-                running_lpips_last = loss_lpips.item()  # 直近の値を保持
+                per_loss = criterion_perceptual(out_lpips, gt_lpips).mean()
+                running_lpips_sum += per_loss.item()
+                running_lpips_last = per_loss.item()  # 直近の値を保持
             else:
-                lambda_lpips = 0.0
-                loss_lpips = 0.0
+                per_loss = 0.0
 
-            total_loss = (base_loss * lambda_l1) + (loss_lpips * lambda_lpips)
-
-            (total_loss / accumulation_steps).backward()
+            total_loss = (lambda_L1 * base_loss) + (lambda_ssim * ssim_loss) + (lambda_lpips * per_loss)
+            (total_loss / accumulation_steps).backward() 
 
             accum_count += 1
 
@@ -850,7 +906,7 @@ def main():
             print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Kodak24検証を開始します...")
             
             # シードロック安全ガード付きの検証関数を呼び出し [INDEX]
-            val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_lpips)
+            val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_perceptual)
             writer.add_scalar('Val/PSNR_Kodak24_Iter', val_psnr, current_total_updates)
             writer.add_scalar('Val/LPIPS_Kodak24_Iter', val_lpips, current_total_updates)
             print(f"Validation - PSNR: {val_psnr:.2f} dB, LPIPS: {val_lpips:.4f}")
