@@ -144,13 +144,13 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         #self.shuffle = nn.PixelShuffle(upscale_factor=self.sf)
 
     def forward(self, x):
-        b, c, h, w = x.shape  # x: [B, 3, 32, 32]
+        b, c, h, w = x.shape  # x: [B, 3, 36, 36]
 
         # 1. 4倍Unshuffle
         x_unshuffled = self.unshuffle(x)
 
         # 2. U-Net 内部処理
-        s = self.head(x_unshuffled)  # [B, 96, 8, 8]
+        s = self.head(x_unshuffled)  # [B, 96, 9, 9]
         s = self.enc(s)
 
         out = self.down(s)           # [B, 192, 4, 4]
@@ -158,18 +158,16 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
 
         # デコーダー合流
         out = self.up(out)           # [B, 96, 8, 8]
-
-        out = torch.cat([out, s], dim=1) # [B, 128, 8, 8]
+        if out.shape[2:] != s.shape[2:]:
+            out = F.interpolate(out, size=s.shape[2:], mode='bilinear', align_corners=False)
+            
+        out = torch.cat([out, s], dim=1) # [B, 128, 9, 9] ➔ 安全に合流！
         out = self.dec_conv(out)
         out = self.dec(out)
 
-        # 3. 出力層 デコーダーから出た 8x8 特徴マップを 32x32に拡大
+        # 3. 出力層 デコーダーから出た 9x9 特徴マップを 36x36に拡大
         out_upscaled = F.interpolate(out, scale_factor=self.sf, mode='nearest')
-        res_detail = self.tail(out_upscaled) # ➔ [B, 3, 32, 32]
-        
-        # 3. 出力層（4倍 PixelShuffle）
-        #out = self.tail(out)
-        #res_detail = self.shuffle(out) # [B, 3, 128, 128]
+        res_detail = self.tail(out_upscaled) # ➔ [B, 3, 36, 36]
 
         target_h = x.shape[2] * self.sf  # 4倍の縦サイズを計算
         target_w = x.shape[3] * self.sf  # 4倍の横サイズを計算
@@ -188,7 +186,7 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
             mode='bilinear', 
             align_corners=False
         )
-        # 128x128 同士の完璧な足し算をして返却！
+        # 144x144 同士の完璧な足し算をして返却！
         return base_upscaled + res_upscaled
 
 
@@ -577,11 +575,11 @@ def main():
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    checkpoint_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k_latest.pth")
-    best_model_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k_best.pth")
+    checkpoint_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k36_latest.pth")
+    best_model_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k36_best.pth")
 
     # DataLoaderの構築
-    dataset = RealSRCleanPatchDataset(clean_patch_dir="C:/DF2K_clean_patches_256_d16_f8", sf=4, lq_patchsize=32)
+    dataset = RealSRCleanPatchDataset(clean_patch_dir="C:/DF2K_clean_patches_256_d16_f8", sf=4, lq_patchsize=36)
     sampler = WindowsSafeInfiniteRandomSampler(dataset)
     train_loader = DataLoader(
         dataset=dataset, batch_size=real_batch_size, sampler=sampler,
@@ -605,8 +603,8 @@ def main():
     # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
     # 80,000アップデートに対して、[6万歩, 8万歩] で落とします。
     milestones_iters = [
-        int(total_updates * 0.60),  # 60%  (60,000) ➔ （暗記ピーク）一気に 1/10（3e-5）へ急降下させ、過学習の壁を粉砕！
-        int(total_updates * 0.80)   # 80%  (80,000) ➔ さらに 1/10（3e-6）の超精密デバッグモードへ急降下
+        int(total_updates * 0.75),  # 60%  (60,000) ➔ （暗記ピーク）一気に 1/10（3e-5）へ急降下させ、過学習の壁を粉砕！
+        int(total_updates * 0.90)   # 80%  (80,000) ➔ さらに 1/10（3e-6）の超精密デバッグモードへ急降下
     ]
 
     # ベースとなるオプティマイザ（AdamW）
@@ -648,7 +646,7 @@ def main():
            raise FileNotFoundError(f"❌ 再開用ファイル(resume_path)が見つかりません: {resume_path}")
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/df2k')
+    writer = SummaryWriter('runs/df2k36')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -776,7 +774,7 @@ def main():
         }, checkpoint_path)
 
     # 最終モデルの保存
-    final_path = os.path.join(checkpoint_dir, f"naflk_sr_df2k_final.pth")
+    final_path = os.path.join(checkpoint_dir, f"naflk_sr_df2k36_final.pth")
     torch.save(model.state_dict(), final_path)
     print(f"✨ フェーズ完了！ 最終モデル保存先: {final_path}")
 
