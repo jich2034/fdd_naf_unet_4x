@@ -489,7 +489,7 @@ class DIV2KH5Dataset(Dataset):
 # =====================================================================
 # 🔍 6. 128px版・倍率自動可変型 検証関数 (Kodak24生フォルダ直接読み込み対応)
 # =====================================================================
-def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_perceptual=None):
+def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_lpips=None):
 
     # 乱数状態の一時退避
     py_random_state = random.getstate()
@@ -603,8 +603,8 @@ def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda
             sr_lpips_norm = sr_lpips_in * 2.0 - 1.0
             gt_lpips_norm = gt_lpips_in * 2.0 - 1.0
             
-            perceptual_loss = criterion_perceptual(sr_lpips_norm, gt_lpips_norm).mean().item()
-            lpips_list.append(perceptual_loss)
+            loss_lpips = criterion_lpips(sr_lpips_norm, gt_lpips_norm).mean().item()
+            lpips_list.append(loss_lpips)
 
     # 【乱数の完全復元リレー】
     random.setstate(py_random_state)
@@ -643,7 +643,7 @@ def main():
     """
     KAIR方式（完全イテレーション管理）
     """
-    is_transfer_learning = False  # 💡TrueにするとFlickr2K用の転移学習モードに自動切替
+    is_transfer_learning = True  # 💡TrueにするとFlickr2K用の転移学習モードに自動切替
     upscale_factor = 4
 
     real_batch_size = 8           # VRAM制限に合わせた物理サイズ
@@ -654,9 +654,6 @@ def main():
     epochs = 750              # 総アップデート数 100,000回 (100回 × 1000エポック)
     total_updates = epochs * updates_per_epoch
     warmup_iters = 33 * updates_per_epoch       # 5,000回 (50エポック分)
-    
-    base_lr = 3e-4             # フェーズ1：DF2Kデータセット
-    orth_lambda = 1e-4
 
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -666,27 +663,27 @@ def main():
     best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_best.pth")
 
     # 🌟 KAIR方式：再開（Resume）用フラグ
-    is_resume = False              # 途中から再開する場合は True にする
+    is_resume = True              # 途中から再開する場合は True にする
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = FFD_NAF_U_Net_SR_X4().to(device)
-    criterion = CharbonnierLoss(eps=1e-6).to(device)
+    criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
     # 🌟 LPIPS追加：VGGバックボーンのLPIPS評価器を生成（評価モード、GPUへ）
-    criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
+    criterion_lpips = lpips.LPIPS(net='vgg').to(device).eval()
+
+    # ベースとなるオプティマイザ (初期LRを本振りの1/10である 3e-5 に設定)
+    optimizer = optim.AdamW(model.parameters(), lr=3e-5, weight_decay=1e-4)
 
     # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
     # 100,000アップデートに対して、[6万歩, 9万歩, 9.5万歩] で落とします。
     milestones_iters = [
-        int(total_updates * 0.50),  # 50%（3.2万回）: 3e-4 ➔ 3e-5（大まかなノイズ除去の完成）！
+        int(total_updates * 0.30),  # 50%（3.2万回）: 3e-4 ➔ 3e-5（大まかなノイズ除去の完成）！
         int(total_updates * 0.75),  # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
         int(total_updates * 0.90)   # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
     ]
 
     # 直交化を完全に停止するアップデート回数（95,000更新目にロック）
     orth_stop_updates = milestones_iters[0]
-
-    # ベースとなるオプティマイザ (初期LRを本振りの1/10である 3e-5 に設定)
-    optimizer = optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
 
     # ウォームアップ(1,000回更新で 3e-6 から 3e-5 へ立ち上げ)
     scheduler_wu = lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_iters)
@@ -706,10 +703,8 @@ def main():
 
     if is_resume:
         # パターン1: 完全な続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
-        div2k_dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
-        flickr_lite_dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
-        dataset = torch.utils.data.ConcatDataset([div2k_dataset, flickr_lite_dataset])
-        print(f"🌱 【フェーズ1】DF2K (x{upscale_factor}超解像) スクラッチ学習を開始します。")
+        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_r200_flickr_1_4_p128.h5", upscale_factor=upscale_factor)
+        print(f"🌱 【フェーズ2】DIV2K+Flicker2K (x{upscale_factor}超解像) 学習を開始します。")
         if os.path.exists(checkpoint_path):
             print(f"🔄 中断データ(Resume)を検出しました。完全復元を開始します: {checkpoint_path}")
             checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -721,18 +716,19 @@ def main():
 
             print(f"   ➔ 🛠️ 復元成功: Epoch {checkpoint['epoch']} の状態から学習を再開します。 (Best: {best_lpips:.4f})")
         else:
-            raise FileNotFoundError(f"❌ 再開用ファイル(resume_path)が見つかりません: {resume_path}")
+            raise FileNotFoundError(f"❌ 再開用ファイル(checkpoint_path)が見つかりません: {checkpoint_path}")
 
     elif is_transfer_learning:
         # パターン2: 前フェーズからの引き継ぎ（モデルの重みだけを一番最初にロード）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/ost_train_patches128.h5", upscale_factor=upscale_factor)
-        model_load_path = os.path.join(checkpoint_dir, "naflk_sr_df2k_final.pth")
+        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_r200_flickr_1_4_p128.h5", upscale_factor=upscale_factor)
+        model_load_path = os.path.join(checkpoint_dir, "naflk_sr_div2k_final.pth")
         if os.path.exists(model_load_path):
             print(f"📦 先ほど完走したフェーズ1の最終重みを完全ロードしました: {model_load_path}")
             model.load_state_dict(torch.load(model_load_path, map_location=device))
         else:
             raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
-        print(f"🔄 【フェーズ2】OSTテクスチャ (x{upscale_factor}超解像) 転移学習を開始します。")
+        print(f"🔄 【フェーズ2】DIV2K+Flicker2K (x{upscale_factor}超解像) 転移学習を開始します。")
+        base_lr = 3e-5
         start_epoch = 1
         best_lpips = float('inf')
     else:
@@ -742,6 +738,7 @@ def main():
         #dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
         #dataset = torch.utils.data.ConcatDataset([div2k_dataset, flickr_lite_dataset])
         print(f"🌱 【フェーズ1】DF2K (x{upscale_factor}超解像) スクラッチ学習を開始します。")
+        base_lr = 3e-4
         start_epoch = 1
         best_lpips = float('inf')
 
@@ -756,7 +753,7 @@ def main():
     val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Kodak24', '*.png')))
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/div2k')
+    writer = SummaryWriter('runs/mix2k')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -765,8 +762,8 @@ def main():
         
         # 🌟 このエポック（100回更新分）の平均を出すための積算カウンター
         running_loss = 0.0
-        running_orth_sum = 0.0
-        running_orth_last = 0.0
+        running_lpips_sum = 0.0
+        running_lpips_last = 0.0
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -781,30 +778,27 @@ def main():
             img_lq, img_gt = next(data_iter)
             img_lq, img_gt = img_lq.to(device), img_gt.to(device)
 
-            # 🌟 総更新回数をベースに直交化フェーズ（ウォームアップ明け 〜 95%未満）を判定
-            #is_orth_phase = (warmup_iters < global_update_count < orth_stop_updates)
-            is_orth_phase = False
             # 1. 順伝播 ＆ 勾配累積のスケール補正
             output = model(img_lq)
-            base_loss = criterion(output, img_gt)
+            base_loss = criterion_L1(output, img_gt)
+            running_loss += base_loss.item()
+            lambda_l1 = 1.0
+            is_lpips_phase = (warmup_iters < global_update_count)
+            if is_lpips_phase:
+                out_lpips = output * 2.0 - 1.0
+                gt_lpips = img_gt * 2.0 - 1.0
 
-            #out_lpips = output * 2.0 - 1.0
-            #gt_lpips = img_gt * 2.0 - 1.0
-
-            #perceptual_loss = criterion_perceptual(out_lpips, gt_lpips).mean()
-                
-            if is_orth_phase:
-                orth_penalty = calculate_orthogonal_loss(model, beta=orth_lambda)
+                loss_lpips = criterion_lpips(out_lpips, gt_lpips).mean()
+                lambda_lpips = 0.05  # 効きすぎる場合は 0.2〜0.5 の間で微調整してください
+                running_lpips_sum += loss_lpips.item()
+                running_lpips_last = loss_lpips.item()  # 直近の値を保持
             else:
-                orth_penalty = torch.tensor(0.0, device=device, dtype=torch.float32)
+                lambda_lpips = 0.0
+                loss_lpips = 0.0
 
-            total_loss = base_loss + orth_penalty
+            total_loss = (base_loss * lambda_l1) + (loss_lpips * lambda_lpips)
 
             (total_loss / accumulation_steps).backward()
-
-            running_loss += base_loss.item()
-            running_orth_sum += orth_penalty.item()
-            running_orth_last = orth_penalty.item()  # 直近の値を保持
 
             accum_count += 1
 
@@ -830,7 +824,8 @@ def main():
                 # tqdmプログレスバーを1進め、右端の生ログを更新
                 pbar.update(1)
                 pbar.set_postfix({
-                    "loss": f"{base_loss.item():.4f}"
+                    "L1": f"{base_loss.item():.4f}",
+                    "LPIPS": f"{running_lpips_last:.5f}"
                 })
 
         # barを閉じる
@@ -842,11 +837,11 @@ def main():
         # 100回更新に要した全データロード回数（400回分）で割って完璧な平均値を出す
         actual_data_steps = updates_per_epoch * accumulation_steps  # 400
         avg_loss = running_loss / actual_data_steps
-        avg_orth = running_orth_sum / updates_per_epoch
+        avg_lpips = running_lpips_sum / actual_data_steps
 
         # TensorBoardへエポック平均をプロット
         writer.add_scalar('Loss/Train_L1_Epoch', avg_loss, epoch)
-        writer.add_scalar('Loss/Train_Orth_Epoch', avg_orth, epoch)
+        writer.add_scalar('Loss/Train_lpips_Epoch', avg_lpips, epoch)
 
         current_total_updates = epoch * updates_per_epoch
 
@@ -855,7 +850,7 @@ def main():
             print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Kodak24検証を開始します...")
             
             # シードロック安全ガード付きの検証関数を呼び出し [INDEX]
-            val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_perceptual)
+            val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_lpips)
             writer.add_scalar('Val/PSNR_Kodak24_Iter', val_psnr, current_total_updates)
             writer.add_scalar('Val/LPIPS_Kodak24_Iter', val_lpips, current_total_updates)
             print(f"Validation - PSNR: {val_psnr:.2f} dB, LPIPS: {val_lpips:.4f}")
@@ -872,7 +867,7 @@ def main():
 
         # 毎エポック終了時の美しいコンソール進捗ログ（表示は人間直感の「1〜1000」で表示）
         curr_lr = optimizer.param_groups[0]['lr']
-        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | Loss: {avg_loss:.6f}")
+        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | avg_loss: {avg_loss:.6f} | avg_lpips: {avg_lpips:.6f}")
 
         # 中断・再開用のチェックポイントを毎エポック確実に上書き保存（熱暴走・切断対策）
         torch.save({
