@@ -377,70 +377,55 @@ def worker_init_fn(worker_id):
 # =====================================================================
 # 💾 4. 128px HDF5 直読み超高速Dataset (Cubic縮小・シングル劣化仕様)
 # =====================================================================
-class DIV2KH5Dataset(Dataset):
-    def __init__(self, h5_path, upscale_factor=2):
-        super().__init__()
-        self.h5_path = h5_path
-        self.sf = upscale_factor  # 2 または 4
-
-        self.h5_file = None
-        self.patches_dataset = None
-
-        with h5py.File(self.h5_path, 'r') as f:
-            self.total_patches = len(f['patches'])
-            self.h5_patch_size = f['patches'].shape[1]
-
-        # モデルへの入力解像度(LQ)をあなたの狙い通り「64x64」に固定！
-        self.lq_size = self.h5_patch_size // self.sf
+class RealSRCleanPatchDataset(Dataset):
+    def __init__(self, clean_patch_dir, sf=2, lq_patchsize=64):
+        self.sf = sf
+        self.lq_patchsize = lq_patchsize
+        self.gt_size = lq_patchsize * sf # 128
         
-        # 倍率（sf）に応じて、正解画像(GT)が保持すべき正確なサイズを逆算
-        self.gt_size = self.lq_size * self.sf
-
-        print(f"データセット初期化完了")
-        print(f"   ➔ 設定倍率: x{self.sf} 超解像タスク")
-        print(f"   ➔ 入力LQサイズ: {self.lq_size}x{self.lq_size} ➔ 正解GTサイズ: {self.gt_size}x{self.gt_size}")
-        print(f"   ➔ 総パッチ数: {self.total_patches} 枚")
+        self.patch_paths = []
+        valid_extensions = ('.png', '.jpg', '.jpeg')
+        
+        # サブフォルダ内から256パッチのフルパスをすべて自動回収
+        for root, _, files in os.walk(clean_patch_dir):
+            for file in files:
+                if file.lower().endswith(valid_extensions):
+                    self.patch_paths.append(os.path.join(root, file))
+                    
+        self.patch_paths.sort()
+        print(f"📦 [Dataset] {len(self.patch_paths)} 枚の綺麗な256パッチを認識しました。学習時にオンザフライでBSRGAN+劣化を適用します。")
 
     def __len__(self):
-        return self.total_patches
+        return len(self.patch_paths)
 
-    def __getitem__(self, idx):
-        if self.h5_file is None:
-            self.h5_file = h5py.File(self.h5_path, 'r', swmr=True)
-            self.patches_dataset = self.h5_file['patches']
+    def __getitem__(self, index):
+        # 1. 256x256の超軽量な綺麗なパッチをディスクから一瞬でロード
+        img_clean = cv2.imread(self.patch_paths[index], cv2.IMREAD_COLOR)
+        img_clean = img_clean.astype(np.float32) / 255.0
 
-        # 1. HDF5からオリジナルパッチを読み込み
-        img_orig_np = self.patches_dataset[idx]
-
-        # 2. BGR ➔ RGB反転 ＆ [0.0 〜 1.0] 化
-        img_gt_rgb = cv2.cvtColor(img_orig_np, cv2.COLOR_BGR2RGB)
-        img_gt_input = img_gt_rgb.astype(np.float32) / 255.0
-
-        # 3. 🔥 RealSR用のブラインド劣化関数をそのまま実行
-        img_lq_np, img_gt_np = blindsr.degradation_bsrgan_32(
-            img_gt_input,
-            sf=self.sf
+        # 2. 256画像に対して、BSRGAN+ の強力な劣化を「リアルタイム」に実行！
+        # 2周目、3周目の周回（エポック）時にも、毎回完全に違うノイズ・ボケが施されます
+        lq, hq = blindsr.degradation_bsrgan_32(
+            img_clean,
+            sf=self.sf,
+            lq_patchsize=self.lq_patchsize,
+            isp_model=None
         )
 
-        # 4. データオーグメンテーション
-        if np.random.random() > 0.5:
-            img_lq_np = np.ascontiguousarray(img_lq_np[:, ::-1, :])
-            img_gt_np = np.ascontiguousarray(img_gt_np[:, ::-1, :])
-        if np.random.random() > 0.5:
-            img_lq_np = np.ascontiguousarray(img_lq_np[::-1, :, :])
-            img_gt_np = np.ascontiguousarray(img_gt_np[::-1, :, :])
-            
-        rot_k = np.random.randint(0, 4)
+        # 3. 幾何学的データオーグメンテーション（反転・回転）
+        if random.random() > 0.5:
+            lq, hq = np.ascontiguousarray(lq[:, ::-1, :]), np.ascontiguousarray(hq[:, ::-1, :])
+        if random.random() > 0.5:
+            lq, hq = np.ascontiguousarray(lq[::-1, :, :]), np.ascontiguousarray(hq[::-1, :, :])
+        rot_k = random.randint(0, 3)
         if rot_k > 0:
-            img_lq_np = np.ascontiguousarray(np.rot90(img_lq_np, rot_k))
-            img_gt_np = np.ascontiguousarray(np.rot90(img_gt_np, rot_k))
-            
-        # 5. 🛠 【修正点】すでにRGBなので [:, :, ::-1] による再反転を廃止
-        # 高速にテンソル化してモデルにRGBのまま供給します
-        img_lq = torch.from_numpy(np.ascontiguousarray(img_lq_np)).permute(2, 0, 1).float()
-        img_gt = torch.from_numpy(np.ascontiguousarray(img_gt_np)).permute(2, 0, 1).float()
-        return img_lq, img_gt
+            lq, hq = np.ascontiguousarray(np.rot90(lq, rot_k)), np.ascontiguousarray(np.rot90(hq, rot_k))
 
+        # 4. [H, W, C] ➔ [C, H, W] へ軸の順番を入れ替え、かつRGB化して Tensor で出力
+        lq = cv2.cvtColor(lq, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
+        hq = cv2.cvtColor(hq, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
+        
+        return torch.from_numpy(np.ascontiguousarray(lq)), torch.from_numpy(np.ascontiguousarray(hq))
 
 # =====================================================================
 # 🔍 6. 128px版・倍率自動可変型 検証関数 (Kodak24生フォルダ直接読み込み対応)
@@ -462,7 +447,10 @@ def validate_model(model, img_paths, upscale_factor=2, device=torch.device('cuda
 
             # 1. 📏 オリジナルのサイズ取得（パディング前の純粋な正解サイズ）
             h_orig, w_orig, _ = img_gt_orig.shape
-
+            h_orig = h_orig - (h_orig % upscale_factor)
+            w_orig = w_orig - (w_orig % upscale_factor)
+            img_gt_orig = img_gt_orig[:h_orig, :w_orig, :]
+            
             # BGR ➔ RGB変換 ＆ [0.0 〜 1.0] 化
             img_gt_rgb = cv2.cvtColor(img_gt_orig, cv2.COLOR_BGR2RGB)
             img_gt_input = img_gt_rgb.astype(np.float32) / 255.0
@@ -485,7 +473,7 @@ def validate_model(model, img_paths, upscale_factor=2, device=torch.device('cuda
             img_lq_raw = cv2.cvtColor(img_lq_raw, cv2.COLOR_BGR2RGB)
 
             # 3. 🎯 【このモデルの最重要コア：LQ段階での完璧なパディング】
-            # あなたのモデルは入力LQが「8の倍数」であれば、内部のUnshuffleとDown/Upが完璧にシンクロします
+            # あなたのモデルは入力LQが「4の倍数」であれば、内部のUnshuffleとDown/Upが完璧にシンクロします
             h_lq_raw, w_lq_raw, _ = img_lq_raw.shape
             h_pad = (8 - h_lq_raw % 8) % 8
             w_pad = (8 - w_lq_raw % 8) % 8
@@ -572,14 +560,14 @@ def main():
 
     upscale_factor = 4
 
-    real_batch_size = 32           # VRAM制限に合わせた物理サイズ
+    real_batch_size = 16           # VRAM制限に合わせた物理サイズ
     virtual_batch_size = 32       # BatchNorm2dが最高に安定する理想のバッチサイズ
     accumulation_steps = virtual_batch_size // real_batch_size
 
     updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に固定
-    epochs = 800              # 総アップデート数 80,000回 (100回 × 8000エポック)
+    epochs = 1000              # 総アップデート数 100,000回 (100回 × 1000エポック)
     total_updates = epochs * updates_per_epoch
-    warmup_iters = 8 * updates_per_epoch       # 5,000回 (5エポック分)
+    warmup_iters = 50 * updates_per_epoch       # 5,000回 (50エポック分)
 
     base_lr = 3e-4
 
@@ -589,11 +577,11 @@ def main():
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    checkpoint_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_df2k_latest.pth")
-    best_model_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_df2k_best.pth")
+    checkpoint_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k_latest.pth")
+    best_model_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_2x_df2k_best.pth")
 
     # DataLoaderの構築
-    dataset = DIV2KH5Dataset(h5_path='E:/datasets/div2k_r200_flickr_1_4_p128.h5', upscale_factor=upscale_factor)
+    dataset = RealSRCleanPatchDataset(clean_patch_dir="C:/DF2K_clean_patches_256_d16_f8", sf=4, lq_patchsize=32)
     sampler = WindowsSafeInfiniteRandomSampler(dataset)
     train_loader = DataLoader(
         dataset=dataset, batch_size=real_batch_size, sampler=sampler,
@@ -603,22 +591,22 @@ def main():
     val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Set5', '*.png')))
 
     model = FFD_NAF_U_Net_SR_X4().to(device)
-    model_load_path = os.path.join(checkpoint_dir, "naflk_sr_div2k_final.pth")
-    if os.path.exists(model_load_path):
-        print(f"📦 先ほど完走したフェーズ1の最終重みをロードしました: {model_load_path}")
-        model.load_state_dict(torch.load(model_load_path, map_location=device))
-    else:
-        raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
-    print(f"🔄 【フェーズ2】DF2K (x{upscale_factor}超解像) 転移学習を開始します。")
+    #model_load_path = os.path.join(checkpoint_dir, "naflk_sr_div2k_final.pth")
+    #if os.path.exists(model_load_path):
+    #    print(f"📦 先ほど完走したフェーズ1の最終重みをロードしました: {model_load_path}")
+    #    model.load_state_dict(torch.load(model_load_path, map_location=device))
+    #else:
+    #    raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
+    #print(f"🔄 【フェーズ2】DF2K (x{upscale_factor}超解像) 転移学習を開始します。")
 
     criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
     criterion_ssim = PyTorchSSIMLoss(window_size=7).to(device)
     
     # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
-    # 80,000アップデートに対して、[4.8万歩, 6.4万歩] で落とします。
+    # 80,000アップデートに対して、[6万歩, 8万歩] で落とします。
     milestones_iters = [
-        int(total_updates * 0.60),  # 60%  (48,000) ➔ （暗記ピーク）一気に 1/10（3e-5）へ急降下させ、過学習の壁を粉砕！
-        int(total_updates * 0.80)   # 80%  (64,000) ➔ さらに 1/10（3e-6）の超精密デバッグモードへ急降下
+        int(total_updates * 0.60),  # 60%  (60,000) ➔ （暗記ピーク）一気に 1/10（3e-5）へ急降下させ、過学習の壁を粉砕！
+        int(total_updates * 0.80)   # 80%  (80,000) ➔ さらに 1/10（3e-6）の超精密デバッグモードへ急降下
     ]
 
     # ベースとなるオプティマイザ（AdamW）
@@ -641,6 +629,7 @@ def main():
 
     start_epoch = 1
     best_psnr = 0.0
+    is_ssim_phase = False
 
     if is_resume:
        # パターン1: 続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
@@ -687,21 +676,27 @@ def main():
             # 1. 順伝播 ＆ 勾配累積のスケール補正
             output = model(img_lq)
 
-            base_loss = criterion_L1(output, img_gt)
-
-            is_ssim_phase = True
-            if is_ssim_phase:
-                ssim_loss = criterion_ssim(output, img_gt)
+            #if global_update_count >= milestones_iters[0]:
+            if global_update_count >= warmup_iters:
+                if not is_ssim_phase:
+                    print(f"\n🚀 [⚡SSIM有効化] {global_update_count}itに到達。ここからSSIM Lossを投入しまします！")
+                is_ssim_phase = True
             else:
-                ssim_loss = torch.tensor(0.0, device=device)
+                is_ssim_phase = False
+            loss_L1 = criterion_L1(output, img_gt)
 
-            total_loss = (lambda_L1 * base_loss) + (lambda_ssim * ssim_loss)
+            if is_ssim_phase:
+                loss_SSIM = criterion_ssim(output, img_gt)
+            else:
+                loss_SSIM = torch.tensor(0.0, device=device)
+
+            total_loss = (lambda_L1 * loss_L1) + (lambda_ssim * loss_SSIM)
 
             (total_loss / accumulation_steps).backward()
 
-            running_loss += base_loss.item()
-            running_ssim_sum += ssim_loss.item()
-            running_ssim_last = ssim_loss.item()  # 直近の値を保持
+            running_loss += loss_L1.item()
+            running_ssim_sum += loss_SSIM.item()
+            running_ssim_last = loss_SSIM.item()  # 直近の値を保持
 
             accum_count += 1
 
@@ -727,7 +722,7 @@ def main():
                 # tqdmプログレスバーを1進め、右端の生ログを更新
                 pbar.update(1)
                 pbar.set_postfix({
-                    "Loss": f"{base_loss.item():.4f}",
+                    "Loss": f"{loss_L1.item():.4f}",
                     "SSIM": f"{running_ssim_last:.5f}"
                 })
 
@@ -759,7 +754,7 @@ def main():
             # print(f"📊 [検証結果] Val PSNR: {val_psnr:.3f}dB (ベスト記録: {best_psnr:.3f}dB)")
 
             # ベストスコアの更新・最高重みの保存判定
-            if val_psnr > best_psnr and current_total_updates >= 32000:
+            if val_psnr > best_psnr and current_total_updates >= 40000:
                 best_psnr = val_psnr
                 torch.save(model.state_dict(), best_model_path)
                 print(f"🌟 最高知覚画質更新！ベストモデルをドライブへ保存しました (Best PSNR: {best_psnr:.4f})")
@@ -771,7 +766,7 @@ def main():
         curr_lr = optimizer.param_groups[0]['lr']
         print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | Loss: {avg_loss:.6f} | SSIM: {avg_ssim:.6f}")
 
-        # 中断・再開用のチェックポイントを保存（熱暴走・切断対策）
+        # 中断・再開用のチェックポイントを50エポック毎に保存（熱暴走・切断対策）
         torch.save({
             'epoch': epoch,
             'model_state_dict': model.state_dict(),
