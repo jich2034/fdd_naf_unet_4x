@@ -30,7 +30,6 @@ from tqdm import tqdm
 
 import scipy
 from scipy import ndimage
-import lpips
 
 # =====================================================================
 # モデル定義 実世界超解像（RealSR）
@@ -50,7 +49,7 @@ class SimpleGate(nn.Module):
 class LargeKernelBlock(nn.Module):
     def __init__(self, channels):
         super().__init__()
-        # 内部解像度 8x8〜4x4 に完全にシンクロする「5x5カーネル (padding=2)」
+        # 5x5 大局カーネル (padding = kernel_size // 2)
         self.dwconv = nn.Conv2d(channels, channels, kernel_size=5, padding=2, groups=channels, bias=True)
         self.norm_dw = LayerNorm2d(channels)
 
@@ -192,6 +191,7 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         # 128x128 同士の完璧な足し算をして返却！
         return base_upscaled + res_upscaled
 
+
 # =====================================================================
 # 📦 2. 損失関数
 # =====================================================================
@@ -253,7 +253,9 @@ class PyTorchSSIMLoss(nn.Module):
         
         sigma1_sq = F.conv2d(img1 ** 2, self.window, groups=self.channels) - mu1_sq
         sigma2_sq = F.conv2d(img2 ** 2, self.window, groups=self.channels) - mu2_sq
+        #sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
         sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
+
 
         ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
         
@@ -329,7 +331,7 @@ def calculate_orthogonal_loss(model, beta=1e-4):
     return beta * (ortho_loss / count)
 
 # =====================================================================
-# 3. Windowsマルチプロセス安全・無限サンプラー
+# 📦 3. Windowsマルチプロセス安全・無限サンプラー
 # =====================================================================
 class WindowsSafeInfiniteRandomSampler(Sampler):
     def __init__(self, data_source):
@@ -448,10 +450,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_perceptual=None):
+def validate_model(model, img_paths, upscale_factor=2, device=torch.device('cuda')):
     model.eval()
     psnr_list = []
-    lpips_list = []
 
     with torch.no_grad():
         for path in img_paths:
@@ -526,25 +527,10 @@ def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda
             psnr = util.calculate_y_channel_psnr(img_sr_final_bgr, img_gt_final_bgr, border=4)
             psnr_list.append(psnr)
 
-            # 6. 🌟【LPIPS（知覚損失）の正確な計算】
-            if criterion_perceptual is not None:
-                # 比較対象（GT）のオリジナルをRGBテンソル化
-                img_gt_orig_rgb = cv2.cvtColor(img_gt_orig, cv2.COLOR_BGR2RGB)
-                gt_lpips_np = img_gt_orig_rgb.astype(np.float32) / 255.0
-                gt_lpips_tensor = torch.from_numpy(np.ascontiguousarray(gt_lpips_np)).permute(2, 0, 1).float()
-                gt_lpips_in = gt_lpips_tensor.unsqueeze(0).to(device)
-
-                # スライス済みのピュアなSRテンソルをそのまま仕様に合わせてスケール変換
-                sr_lpips_norm = sr_final_tensor * 2.0 - 1.0
-                gt_lpips_norm = gt_lpips_in * 2.0 - 1.0
-
-                lpips_score = criterion_perceptual(sr_lpips_norm, gt_lpips_norm).mean().item()
-                lpips_list.append(lpips_score)
-
     model.train()
     mean_psnr = np.mean(psnr_list) if psnr_list else 0.0
-    mean_lpips = np.mean(lpips_list) if lpips_list else 0.0
-    return mean_psnr, mean_lpips
+
+    return mean_psnr
 
 
 """
@@ -591,23 +577,23 @@ def main():
     accumulation_steps = virtual_batch_size // real_batch_size
 
     updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に固定
-    epochs = 800              # 総アップデート数 100,000回 (100回 × 1000エポック)
+    epochs = 800              # 総アップデート数 80,000回 (100回 × 8000エポック)
     total_updates = epochs * updates_per_epoch
-    warmup_iters = 40 * updates_per_epoch       # 5,000回 (50エポック分)
+    warmup_iters = 8 * updates_per_epoch       # 5,000回 (5エポック分)
 
     base_lr = 3e-4
 
     lambda_L1 = 1.0
-    lambda_ssim = .0
+    lambda_ssim = .02
 
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    checkpoint_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_4x_div2k_latest.pth")
-    best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_4x_div2k_best.pth")
+    checkpoint_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_df2k_latest.pth")
+    best_model_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_df2k_best.pth")
 
     # DataLoaderの構築
-    dataset = DIV2KH5Dataset(h5_path='E:/datasets/div2k_train_patches128_600.h5', upscale_factor=upscale_factor)
+    dataset = DIV2KH5Dataset(h5_path='E:/datasets/div2k_r200_flickr_1_4_p128.h5', upscale_factor=upscale_factor)
     sampler = WindowsSafeInfiniteRandomSampler(dataset)
     train_loader = DataLoader(
         dataset=dataset, batch_size=real_batch_size, sampler=sampler,
@@ -617,9 +603,16 @@ def main():
     val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Set5', '*.png')))
 
     model = FFD_NAF_U_Net_SR_X4().to(device)
+    model_load_path = os.path.join(checkpoint_dir, "naflk_sr_div2k_final.pth")
+    if os.path.exists(model_load_path):
+        print(f"📦 先ほど完走したフェーズ1の最終重みをロードしました: {model_load_path}")
+        model.load_state_dict(torch.load(model_load_path, map_location=device))
+    else:
+        raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
+    print(f"🔄 【フェーズ2】DF2K (x{upscale_factor}超解像) 転移学習を開始します。")
+
     criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
     criterion_ssim = PyTorchSSIMLoss(window_size=7).to(device)
-    criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
     
     # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
     # 80,000アップデートに対して、[4.8万歩, 6.4万歩] で落とします。
@@ -631,9 +624,9 @@ def main():
     # ベースとなるオプティマイザ（AdamW）
     optimizer = optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
 
-    # ウォームアップ（4,000回更新かけて直線的に 3e-5 から 3e-4 まで優しく立ち上げる）
+    # ウォームアップ（400回更新かけて直線的に 3e-5 から 3e-4 まで優しく立ち上げる）
     scheduler_wu = lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_iters)
-    # 48000 - 4000 = 44000歩 / 64000 - 4000 = 60000歩 ...
+    # 48000 - 400 = 47600歩 / 64000 - 400 = 63600歩 ...
     scheduler_main = CustomMultiStepLR(
         optimizer, 
         milestones=[m_iter - warmup_iters for m_iter in milestones_iters], 
@@ -651,7 +644,7 @@ def main():
 
     if is_resume:
        # パターン1: 続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
-       resume_path = os.path.join(checkpoint_dir, 'naflk_unet_realSR_4x_div2k_latest.pth')
+       resume_path = os.path.join(checkpoint_dir, 'naflk_sr_df2k_e200.pth')
        if os.path.exists(resume_path):
            print(f"🔄 中断データ(Resume)を検出しました。復元を開始します: {resume_path}")
            checkpoint = torch.load(resume_path, map_location=device)
@@ -666,7 +659,7 @@ def main():
            raise FileNotFoundError(f"❌ 再開用ファイル(resume_path)が見つかりません: {resume_path}")
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/div2k')
+    writer = SummaryWriter('runs/df2k')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -696,7 +689,7 @@ def main():
 
             base_loss = criterion_L1(output, img_gt)
 
-            is_ssim_phase = False
+            is_ssim_phase = True
             if is_ssim_phase:
                 ssim_loss = criterion_ssim(output, img_gt)
             else:
@@ -755,19 +748,18 @@ def main():
 
         current_total_updates = epoch * updates_per_epoch
 
-        # 🌟 2000の倍数、または最終エポック（epoch=999）の終了時にカチッと同期！
-        if current_total_updates % 2000 == 0 or epoch == epochs:
+        # 🌟 4000の倍数、または最終エポック（epoch=999）の終了時にカチッと同期！
+        if current_total_updates % 1000 == 0 or epoch == epochs:
             print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Set5検証を開始します...")
             
             # シードロック安全ガード付きの検証関数を呼び出し
-            val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_perceptual)
+            val_psnr = validate_model(model, val_img_paths, upscale_factor, device)
             writer.add_scalar('Val/PSNR_Iter', val_psnr, current_total_updates)
-            writer.add_scalar('Val/LPIPS_Iter', val_lpips, current_total_updates)
-            print(f"Validation - PSNR: {val_psnr:.2f} dB, LPIPS: {val_lpips:.4f}")
+            print(f"Validation - PSNR: {val_psnr:.2f} dB")
             # print(f"📊 [検証結果] Val PSNR: {val_psnr:.3f}dB (ベスト記録: {best_psnr:.3f}dB)")
 
-            # ベストスコアの更新・最高重みの保存判定（LPIPS基準）
-            if val_psnr > best_psnr and current_total_updates >= 40000:
+            # ベストスコアの更新・最高重みの保存判定
+            if val_psnr > best_psnr and current_total_updates >= 32000:
                 best_psnr = val_psnr
                 torch.save(model.state_dict(), best_model_path)
                 print(f"🌟 最高知覚画質更新！ベストモデルをドライブへ保存しました (Best PSNR: {best_psnr:.4f})")
@@ -789,7 +781,7 @@ def main():
         }, checkpoint_path)
 
     # 最終モデルの保存
-    final_path = os.path.join(checkpoint_dir, f"naflk_sr_div2k_final.pth")
+    final_path = os.path.join(checkpoint_dir, f"naflk_sr_df2k_final.pth")
     torch.save(model.state_dict(), final_path)
     print(f"✨ フェーズ完了！ 最終モデル保存先: {final_path}")
 
