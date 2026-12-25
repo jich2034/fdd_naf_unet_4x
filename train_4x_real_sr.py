@@ -471,18 +471,10 @@ class DIV2KH5Dataset(Dataset):
         img_gt_rgb = cv2.cvtColor(img_gt_base, cv2.COLOR_BGR2RGB)
         img_gt_input = img_gt_rgb.astype(np.float32) / 255.0
 
-        # =====================================================================
-        # 🔨【本物の退化リレー】：拡張済みの綺麗な画像に対して、BSRGANエンジンを完全駆動！
-        # =====================================================================
-        # 第一引数: すでに反転・回転が完了している [0.0 〜 1.0] レンジのフル解像度 RGB 画像 [INDEX]
-        # sf: 2倍仕様 / lq_patchsize: あなたの神ハックサイズ「64」をダイレクト指定！ [INDEX, INDEX]
-        # 
-        # 完璧な物理法則に従って「Wぼかし×Wリサイズ×Wノイズ×ダブルJPEG」の嵐を駆け抜け、
-        # 最後の random_crop により、位置・サイズが1ミリの狂いもなく完全シンクロした
-        # 『本物の劣化画像 (img_L_np: 64x64)』と『本物の正解画像 (img_H_np: 128x128)』が返ってきます！！！ [INDEX]
-        img_lq_np, img_gt_np = blindsr.degradation_bsrgan_32(
+        img_lq_np, img_gt_np = blindsr.degradation_bsrgan_plus_32(
             img_gt_input, 
-            sf=self.sf
+            sf=self.sf,
+            use_sharp=False
         )
 
         # 4. 🔀 形状入れ替え（HWC ➔ CHW）を行ってテンソル化
@@ -540,26 +532,33 @@ def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda
             )
 
             # 🌟【検証専用スリム化劣化ループ】
-            shuffle_order = random.sample(range(4), 4)
-            jpeg_prob = 0.9
+            shuffle_order = random.sample(range(13), 13)
+            poisson_prob, speckle_prob = 0.1, 0.1
 
             for i in shuffle_order:
-                # ぼかし処理1
-                if i == 0:
-                    img = blindsr.add_blur_32(img, upscale_factor)  # ⭕ 共通化
-                
-                # ぼかし処理2（ダブルブラーの再現）
-                elif i == 1:
-                    img = blindsr.add_blur_32(img, upscale_factor)  # ⭕ 共通化
+                # ぼかし処理（i=0, 1, 7, 8）
+                if i in (0, 1, 7, 8):
+                    img = blindsr.add_blur_32(img, upscale_factor)
 
-                # ガウスノイズ処理
-                elif i == 2:
-                    img = blindsr.add_Gaussian_noise_32(img)  # ⭕ 共通化
+                # ガウスノイズ処理（i=2, 9）
+                elif i in (2, 9):
+                    img = blindsr.add_Gaussian_noise_32(img)
 
-                # JPEG圧縮ノイズ処理
-                elif i == 3:
-                    if random.random() < jpeg_prob:
-                        img = blindsr.add_JPEG_noise(img)
+                # ポアソンノイズ（i=3, 10）
+                elif i in (3, 10):
+                    if random.random() < poisson_prob:
+                        img = blindsr.add_Poisson_noise(img)
+
+                # スペックルノイズ（i=4, 11）
+                elif i in (4, 11):
+                    if random.random() < speckle_prob:
+                        img = blindsr.add_speckle_noise(img)
+
+                # JPEG圧縮ノイズ（i=6）
+                elif i == 6:
+                    img = blindsr.add_JPEG_noise(img)
+
+                # ※ i=5, 12 のISPモデルは検証では使わないため自動スキップ
 
             # 最終JPEG圧縮ノイズを焼き付ける
             img_lq_np = blindsr.add_JPEG_noise(img)
@@ -652,18 +651,17 @@ def main():
     accumulation_steps = virtual_batch_size // real_batch_size
 
     updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に完全固定
-    epochs = 300              # 総アップデート数 100,000回 (100回 × 1000エポック)
+    epochs = 750              # 総アップデート数 100,000回 (100回 × 1000エポック)
     total_updates = epochs * updates_per_epoch
-    warmup_iters = 10 * updates_per_epoch       # 5,000回 (50エポック分)
+    warmup_iters = 33 * updates_per_epoch       # 5,000回 (50エポック分)
     
-    # base_lr = 3e-4             # フェーズ1：DF2Kデータセット
-    base_lr = 3e-5             # フェーズ2：OSTデータセット
+    base_lr = 3e-4             # フェーズ1：DF2Kデータセット
     orth_lambda = 1e-4
 
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    suffix = "ost" if is_transfer_learning else "df2k"
+    suffix = "flickr2k" if is_transfer_learning else "div2k"
     checkpoint_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_latest.pth")
     best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_best.pth")
 
@@ -672,7 +670,7 @@ def main():
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = FFD_NAF_U_Net_SR_X4().to(device)
-    criterion = HybridSpectralLoss(eps=1e-6, fft_weight=0.02).to(device)
+    criterion = CharbonnierLoss(eps=1e-6).to(device)
     # 🌟 LPIPS追加：VGGバックボーンのLPIPS評価器を生成（評価モード、GPUへ）
     criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
 
@@ -680,6 +678,7 @@ def main():
     # 100,000アップデートに対して、[6万歩, 9万歩, 9.5万歩] で落とします。
     milestones_iters = [
         int(total_updates * 0.50),  # 50%（3.2万回）: 3e-4 ➔ 3e-5（大まかなノイズ除去の完成）！
+        int(total_updates * 0.75),  # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
         int(total_updates * 0.90)   # 90%（5.8回）: 3e-6 ➔ 3e-7（極小歩幅の超精密デバッグモード）
     ]
 
@@ -738,8 +737,9 @@ def main():
         best_lpips = float('inf')
     else:
         # パターン3: まったくの最初から（スクラッチ学習）
-        div2k_dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
+        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
+        #div2k_dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
+        #dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
         #dataset = torch.utils.data.ConcatDataset([div2k_dataset, flickr_lite_dataset])
         print(f"🌱 【フェーズ1】DF2K (x{upscale_factor}超解像) スクラッチ学習を開始します。")
         start_epoch = 1
@@ -756,7 +756,7 @@ def main():
     val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Kodak24', '*.png')))
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/ost')
+    writer = SummaryWriter('runs/div2k')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -779,60 +779,6 @@ def main():
         # 🌟 100回重みが更新されるまで、このエポックのwhileループを回し続ける
         while update_step < updates_per_epoch:
             img_lq, img_gt = next(data_iter)
-
-            # =====================================================================
-            # 🖼️ 【学習開始直前・B=8完全同期セーフティストップ回路】
-            # =====================================================================
-            import matplotlib.pyplot as plt
-            import sys
-    
-            print("🔍 [目視デバッグ] Flickr78万枚の DataLoader から最初のバッチを引き出して検査中...")
-            img_lq_check, img_gt_check = next(data_iter)
-            desired_pairs = 8
-            # 🌟 現在のリアルなバッチサイズ（今回は 8）を動的に引っこ抜きます！
-            current_batch_size = img_lq_check.shape[0] 
-            # 表示するペアの数を、バッチサイズの上限（8枚なら4組）に完璧にアジャスト
-            display_pairs = current_batch_size // 2 
-
-            print(f"   ➔ 劣化入力画像(img_lq)のテンソル形状: {img_lq_check.shape} (期待値: [B, 3, 32, 32])")
-            print(f"   ➔ 正解高画質(img_gt)のテンソル形状: {img_gt_check.shape} (期待値: [B, 3, 128, 128])")
-            print(f"   ➔ 数値レンジ: img_lq [{img_lq_check.min():.2f} 〜 {img_lq_check.max():.2f}], img_gt [{img_gt_check.min():.2f} 〜 {img_gt_check.max():.2f}]")
-
-            # 縦列を表示ペア数（4行）× 横2列（LQとGTの対比）の美しいキャンバスを生成！
-            fig, axes = plt.subplots(display_pairs, 2, figsize=(10, 3 * display_pairs))
-            fig.suptitle("🔥 [Flickr 4倍戦] 開始直前・H/L完全同期チェック (左:劣化LQ / 右:正解GT)", fontsize=14, color='cyan')
-
-            if display_pairs == 1:
-                axes = np.expand_dims(axes, axis=0)
-            # バッチ内のペア数分（4回）だけ、1マスのすれ違いもなく安全に展開ループ
-            for idx in range(display_pairs):
-                lq_img = img_lq_check[idx].permute(1, 2, 0).cpu().numpy()
-                gt_img = img_gt_check[idx].permute(1, 2, 0).cpu().numpy()
-        
-                # 左列：劣化画像（img_lq）
-                ax_lq = axes[idx, 0]
-                ax_lq.imshow(lq_img)
-                ax_lq.set_title(f"LQ {idx+1} ({lq_img.shape[0]}x{lq_img.shape[1]})", fontsize=10)
-                ax_lq.axis('off')
-        
-                # 右列：それと「1chの狂いもなく完全同期した」正解画像（img_gt）
-                ax_gt = axes[idx, 1]
-                ax_gt.imshow(gt_img)
-                ax_gt.set_title(f"GT {idx+1} ({gt_img.shape[0]}x{gt_img.shape[1]})", fontsize=10)
-                ax_gt.axis('off')
-
-            plt.tight_layout()
-            plt.show() # 🌟 ここで画面に4組（計8枚）の最高のアライメント画像が飛び出します！
-    
-            print("\n🛑 [セーフティストップ] 最初の画像ペアの目視確認が正常に完了したため、ここで処理を安全に一時停止しました。")
-            print("   ➔ 色味（RGB）や、後追い幾何学拡張による回転の完全シンクロの手応えを鑑賞できたら、")
-            print("   ➔ このデバッグブロックを『丸ごとコメントアウト（または消去）』して、いよいよ4倍超超解像の10万回戦を爆走させてください！\n")
-    
-            sys.exit(0)
-            # =====================================================================
-
-
-
             img_lq, img_gt = img_lq.to(device), img_gt.to(device)
 
             # 🌟 総更新回数をベースに直交化フェーズ（ウォームアップ明け 〜 95%未満）を判定
@@ -842,6 +788,11 @@ def main():
             output = model(img_lq)
             base_loss = criterion(output, img_gt)
 
+            #out_lpips = output * 2.0 - 1.0
+            #gt_lpips = img_gt * 2.0 - 1.0
+
+            #perceptual_loss = criterion_perceptual(out_lpips, gt_lpips).mean()
+                
             if is_orth_phase:
                 orth_penalty = calculate_orthogonal_loss(model, beta=orth_lambda)
             else:
@@ -879,8 +830,7 @@ def main():
                 # tqdmプログレスバーを1進め、右端の生ログを更新
                 pbar.update(1)
                 pbar.set_postfix({
-                    "loss": f"{base_loss.item():.4f}",
-                    "orth": f"{running_orth_last:.5f}"
+                    "loss": f"{base_loss.item():.4f}"
                 })
 
         # barを閉じる
@@ -901,7 +851,7 @@ def main():
         current_total_updates = epoch * updates_per_epoch
 
         # 🌟 4000の倍数、または最終エポック（epoch=999）の終了時にカチッと100%完全同期発動！
-        if current_total_updates % 1000 == 0 or epoch == epochs:
+        if current_total_updates % 4000 == 0 or epoch == epochs:
             print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Kodak24検証を開始します...")
             
             # シードロック安全ガード付きの検証関数を呼び出し [INDEX]
@@ -922,7 +872,7 @@ def main():
 
         # 毎エポック終了時の美しいコンソール進捗ログ（表示は人間直感の「1〜1000」で表示）
         curr_lr = optimizer.param_groups[0]['lr']
-        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | Loss: {avg_loss:.6f} | Orth: {avg_orth:.6f}")
+        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | Loss: {avg_loss:.6f}")
 
         # 中断・再開用のチェックポイントを毎エポック確実に上書き保存（熱暴走・切断対策）
         torch.save({
