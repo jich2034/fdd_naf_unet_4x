@@ -50,8 +50,8 @@ class SimpleGate(nn.Module):
 class LargeKernelBlock(nn.Module):
     def __init__(self, channels):
         super().__init__()
-        # 7x7 大局カーネル (padding = kernel_size // 2)
-        self.dwconv = nn.Conv2d(channels, channels, kernel_size=11, padding=5, groups=channels, bias=True)
+        # 内部解像度 8x8〜4x4 に完全にシンクロする「5x5カーネル (padding=2)」
+        self.dwconv = nn.Conv2d(channels, channels, kernel_size=5, padding=2, groups=channels, bias=True)
         self.norm_dw = LayerNorm2d(channels)
 
         # メイン通り道：2倍に拡張して SimpleGate で元のチャンネル数に戻す
@@ -77,7 +77,7 @@ class LargeKernelBlock(nn.Module):
         residual = x
         out = self.norm_dw(self.dwconv(x))
 
-        # Conv -> LayerNorm(内部GroupNorm) -> SimpleGate の黄金順序
+        # Conv -> LayerNorm(内部GroupNorm) -> SimpleGate
         out = self.conv1(out)
         out = self.norm1(out)
         out = self.sg(out)
@@ -96,188 +96,101 @@ class Downsample(nn.Module):
     def forward(self, x):
         return self.conv(x)
 
-class FFD_NAF_U_Net_SR_X2(nn.Module):
-    # 🌟 features のデフォルト値を2倍タスクでも完璧に「64」へ換装！
-    def __init__(self, in_channels=3, out_channels=3, features=64):
+class FFD_NAF_U_Net_SR_X4(nn.Module):
+    def __init__(self, in_channels=3, out_channels=3, features=96):
         super().__init__()
-        self.sf = 2  # 2倍超解像
-        
-        # 1. あなたが発見した黄金比：2倍Unshuffleにより、入力の3ch画像は 3 * 2^2 = 12ch へ。
-        # 入力 48x48 ➔ 内部空間は綺麗な偶数の「24x24 (12ch)」からスタートします。
-        self.unshuffle = nn.PixelUnshuffle(downscale_factor=self.sf)
-        in_ch = in_channels * (self.sf ** 2) # 3 * 4 = 12ch
+        self.sf = 4  # 4倍超解像
 
-        # 2. 黄金のヘッド展開リレー：不純物（0.3固定）を混ぜず、12ch ➔ 48ch ➔ features(64ch) へ！
+        # 1. 4倍Unshuffleにより、入力の3ch画像(32x32)は 3 * 4^2 = 48ch へ超凝縮！
+        # 入力 32x32 ➔ 内部空間は圧縮した「8x8 (48ch)」からスタートします。
+        self.unshuffle = nn.PixelUnshuffle(downscale_factor=self.sf)
+        in_ch = in_channels * (self.sf ** 2) # 3 * 16 = 48ch
+
+        # 2. ヘッドリレー：48ch ➔ 72ch ➔ 96ch(features) へ滑らかに拡張！
         self.head = nn.Sequential(
-            nn.Conv2d(in_ch, 48, kernel_size=3, padding=1, bias=True),
-            LayerNorm2d(48),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(48, features, kernel_size=3, padding=1, bias=True),
+            nn.Conv2d(in_ch, 72, kernel_size=3, padding=1, bias=True),
+            LayerNorm2d(72),
+            nn.ReLU(inplace=True), # 72chの生ノイズを完璧にクレンジング
+            nn.Conv2d(72, features, kernel_size=3, padding=1, bias=True),
             LayerNorm2d(features)
         )
 
-        # 🧱 1階層目 (解像度: 24x24、features=64、2連ブロック)
-        self.enc = nn.Sequential(*[LargeKernelBlock(features) for _ in range(2)])
-        self.down = Downsample(features) # 64ch ➔ 128ch (24x24 ➔ 12x12 へ縮小)
+        # 1階層目 (解像度: 8x8、features=96、2連ブロック)
+        self.enc = nn.Sequential(*[LargeKernelBlock(features) for _ in range(6)])
+        self.down = Downsample(features) # 96ch ➔ 192ch (8x8 ➔ 4x4 へ縮小)
 
-        # 🕳️ 最深ボトルネック（解像度: 12x12、最大チャンネル数: 128ch、7x7大局4連ブロック）
+        # 最深ボトルネック (解像度: 4x4、最大チャンネル数: 192ch、4連ブロックで濃厚に学習)
         self.bottleneck = nn.Sequential(*[LargeKernelBlock(features * 2) for _ in range(4)])
 
-        # 🧱 デコーダー階層 (解像度: 12 ➔ 24、128ch ➔ 64ch、2連ブロック)
-        # 上がってきた out(64ch) + 合流する s(64ch) = 計128ch を、features*2 (128) で完璧に迎え撃ちます！
+        # デコーダー階層 (解像度: 4 ➔ 8、192ch ➔ 96ch)
         self.up = nn.ConvTranspose2d(features * 2, features, kernel_size=2, stride=2, bias=True)
         self.dec_conv = nn.Conv2d(features * 2, features, kernel_size=1, bias=True)
-        self.dec = nn.Sequential(*[LargeKernelBlock(features) for _ in range(2)])
+        self.dec = nn.Sequential(*[LargeKernelBlock(features) for _ in range(6)])
 
-        # 🌟 テールの PixelShuffle の倍率を「4倍」にロック！
-        # 24x24 の最終特徴マップを 4倍 することで、24 × 4 ＝ ジャスト「96x96」のGTサイズへ大復活！
-        # 必要な出力チャンネル数： 3ch * (4^2) = 48チャンネル
+        # 3. 出力層（4倍 PixelShuffle により、一気に 128x128 全面へ復元！）
+        # 3ch * (4^2) = 48チャンネル
+        #self.tail = nn.Sequential(
+        #    nn.Conv2d(features, features, kernel_size=3, padding=1, bias=True),
+        #    LayerNorm2d(features),
+        #    nn.Conv2d(features, out_channels * (self.sf ** 2), kernel_size=3, padding=1, bias=True)
+        #)
+
+        # 3 出力層　グリッドレス・テール構造
+        # 拡大された32x32（パッチ時）の特徴マップの境界段差を、3x3の畳み込み層で滑らかに「アイロンがけ」して、ピュアな3ch残差エッジを削り出します。
         self.tail = nn.Sequential(
             nn.Conv2d(features, features, kernel_size=3, padding=1, bias=True),
             LayerNorm2d(features),
-            nn.Conv2d(features, out_channels * (4 ** 2), kernel_size=3, padding=1, bias=True)
+            nn.Conv2d(features, out_channels, kernel_size=3, padding=1, bias=True) # 出力は純粋な3ch！
         )
-        self.shuffle = nn.PixelShuffle(upscale_factor=4)
+        #self.shuffle = nn.PixelShuffle(upscale_factor=self.sf)
 
     def forward(self, x):
-        b, c, h, w = x.shape  # x: [B, 3, 48, 48]
+        b, c, h, w = x.shape  # x: [B, 3, 32, 32]
 
-        # 1. 劣化入力画像を 2倍Unshuffle ➔ [B, 12, 24, 24] へスマート圧縮
+        # 1. 4倍Unshuffle
         x_unshuffled = self.unshuffle(x)
 
-        # 2. 不純物ゼロのピュアな 12ch のまま、黄金のヘッドリレーへダイレクト突入！
-        s = self.head(x_unshuffled)  # [B, 64, 24, 24] へ整合完了！
-        s = self.enc(s)              
+        # 2. U-Net 内部処理
+        s = self.head(x_unshuffled)  # [B, 96, 8, 8]
+        s = self.enc(s)
+
+        out = self.down(s)           # [B, 192, 4, 4]
+        out = self.bottleneck(out)
+
+        # デコーダー合流
+        out = self.up(out)           # [B, 96, 8, 8]
+
+        out = torch.cat([out, s], dim=1) # [B, 128, 8, 8]
+        out = self.dec_conv(out)
+        out = self.dec(out)
+
+        # 3. 出力層 デコーダーから出た 8x8 特徴マップを 32x32に拡大
+        out_upscaled = F.interpolate(out, scale_factor=self.sf, mode='nearest')
+        res_detail = self.tail(out_upscaled) # ➔ [B, 3, 32, 32]
         
-        out = self.down(s)          # [B, 128, 12, 12]
-        out = self.bottleneck(out)   
+        # 3. 出力層（4倍 PixelShuffle）
+        #out = self.tail(out)
+        #res_detail = self.shuffle(out) # [B, 3, 128, 128]
 
-        # デコーダー進行（スキップ接続もシンプルに合流！）
-        out = self.up(out)           # [B, 64, 24, 24]
-        out = torch.cat([out, s], dim=1) # [B, 128, 24, 24] ➔ 綺麗に合流！
-        out = self.dec_conv(out)     # チャンネル数を 64 に再圧縮
-        out = self.dec(out)          
+        target_h = x.shape[2] * self.sf  # 4倍の縦サイズを計算
+        target_w = x.shape[3] * self.sf  # 4倍の横サイズを計算
 
-        # 3. 出力層（4倍 PixelShuffle により、一気に 96x96 全面へ綺麗に復元！）
-        out = self.tail(out)         
-        res_detail = self.shuffle(out) # [B, 3, 128, 128] ➔ 正解画像(GT)の 128x96 と完全シンクロ！
+        res_upscaled = F.interpolate(
+            res_detail, 
+            size=(target_h, target_w), 
+            mode='bilinear', 
+            align_corners=False
+        )
 
-        # 4. 🌟【鉄壁のグローバルスキップ合流】
-        # AIが弾き出してくれた res_detail の本物の最終形状(H, W)を直接ターゲットに指定して
-        # 入力画像 x を bilinear 拡大させ、キャンバスの大きさを 100% 完全自動同期させます！
-        target_h, target_w = res_detail.shape[2], res_detail.shape[3]
+        # 生の低解像画像 x を4倍のサイズにアジャスト
         base_upscaled = F.interpolate(
             x, 
             size=(target_h, target_w), 
             mode='bilinear', 
             align_corners=False
         )
-
-        return base_upscaled + res_detail
-
-
-class FFD_NAF_U_Net_SR_X4(nn.Module):
-    # 🌟 features のデフォルト値を完璧に「64」へ完全換装！
-    def __init__(self, in_channels=3, out_channels=3, features=64):
-        super().__init__()
-        self.sf = 4  # 4倍超解像
-
-        # 1. あなたの発見した黄金比：2倍Unshuffleにより、入力の3chは 3 * 2^2 = 12ch へ。
-        # 端数の切り捨てバグを物理的に完全封殺し、内部を綺麗な偶数の世界（12x12）にします！
-        self.unshuffle = nn.PixelUnshuffle(downscale_factor=2)
-        in_ch = in_channels * (2 ** 2) # 3 * 4 = 12ch
-
-        # 2. 黄金のヘッド展開リレー：不純物（0.3固定）を混ぜず、12ch ➔ 48ch ➔ features(64ch) へ！
-        self.head = nn.Sequential(
-            nn.Conv2d(in_ch, 48, kernel_size=3, padding=1, bias=True),
-            LayerNorm2d(48),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(48, features, kernel_size=3, padding=1, bias=True),
-            LayerNorm2d(features)
-        )
-
-        # 🧱 1階層目 (解像度: 12x12、features=64)
-        self.enc = nn.Sequential(*[LargeKernelBlock(features) for _ in range(2)])
-        self.down = Downsample(features) # 64ch ➔ 128ch (12x12 ➔ 6x6 へ縮小)
-
-        # 🧱 2階層目 (解像度: 6x6、features=128) ➔ 綺麗な偶数のまま最深部へ
-        self.enc_deep = nn.Sequential(*[LargeKernelBlock(features * 2) for _ in range(2)])
-        self.down_deep = Downsample(features * 2) # 128ch ➔ 256ch (6x6 ➔ 3x3 へ縮小)
-
-        # 🕳️ 最深ボトルネック (解像度: 3x3、最大チャンネル数: 256ch、7x7大局6連)
-        self.bottleneck = nn.Sequential(*[LargeKernelBlock(features * 4) for _ in range(4)])
-
-        # 🧱 デコーダー深層 (解像度: 3 ➔ 6、256ch ➔ 128ch)
-        # 上がってきた out(128ch) + 合流する s_deep(128ch) = 計256ch を、features*4 (256) で完璧に迎え撃ちます！
-        self.up_deep = nn.ConvTranspose2d(features * 4, features * 2, kernel_size=2, stride=2, bias=True)
-        self.dec_deep_conv = nn.Conv2d(features * 4, features * 2, kernel_size=1, bias=True)
-        self.dec_deep = nn.Sequential(*[LargeKernelBlock(features * 2) for _ in range(2)])
-
-        # 🧱 デコーダー表層 (解像度: 6 ➔ 12、128ch ➔ 64ch)
-        # 上がってきた out(64ch) + 合流する s(64ch) = 計128ch を、features*2 (128) で完璧に迎え撃ちます！
-        self.up = nn.ConvTranspose2d(features * 2, features, kernel_size=2, stride=2, bias=True)
-        self.dec_conv = nn.Conv2d(features * 2, features, kernel_size=1, bias=True)
-        self.dec = nn.Sequential(*[LargeKernelBlock(features) for _ in range(2)])
-
-        # 🌟 テールの PixelShuffle の倍率を「8倍」に完全ロック！
-        # 12x12 の最終特徴マップを 8倍 することで、12 × 8 ＝ ジャスト「96x96」のGTサイズへ大復活！
-        # 必要な出力チャンネル数： 3ch * (8^2) = 192チャンネル
-        self.tail = nn.Sequential(
-            nn.Conv2d(features, features, kernel_size=3, padding=1, bias=True),
-            LayerNorm2d(features),
-            nn.Conv2d(features, out_channels * (8 ** 2), kernel_size=3, padding=1, bias=True)
-        )
-        self.shuffle = nn.PixelShuffle(upscale_factor=8)
-
-    def forward(self, x):
-        b, c, h, w = x.shape  # x: [B, 3, 24, 24]
-
-        # 1. 劣化入力画像を 2倍Unshuffle ➔ [B, 12, 12, 12] へスマート圧縮
-        x_unshuffled = self.unshuffle(x)
-
-        # 2. 不純物ゼロのピュアな 12ch のまま、黄金のヘッドリレーへダイレクト突入！
-        s = self.head(x_unshuffled)  # [B, 64, 12, 12] へ整合完了！
-        s = self.enc(s)
-
-        s_deep = self.down(s)        # [B, 128, 6, 6]
-        s_deep = self.enc_deep(s_deep)
-
-        out = self.down_deep(s_deep) # [B, 256, 3, 3]
-        out = self.bottleneck(out)
-
-        # デコーダー深層（鉄壁のサイズ自動整合ガード！）
-        out = self.up_deep(out)
-        if s_deep.shape[2:] != out.shape[2:]:
-            s_deep = F.interpolate(s_deep, size=out.shape[2:], mode='nearest')
-        out = torch.cat([out, s_deep], dim=1) # [B, 256, 6, 6] ➔ 綺麗に合流！
-        out = self.dec_deep_conv(out)
-        out = self.dec_deep(out)
-
-        # デコーダー表層（ここも同様に鉄壁サイズガードを配置！）
-        out = self.up(out)
-        if s.shape[2:] != out.shape[2:]:
-            s = F.interpolate(s, size=out.shape[2:], mode='nearest')
-        out = torch.cat([out, s], dim=1) # [B, 128, 12, 12] ➔ 綺麗に合流！
-        out = self.dec_conv(out)
-        out = self.dec(out)
-
-        # 3. 出力層（8倍 PixelShuffle により、一気に 96x96 全面へ綺麗に復元！）
-        out = self.tail(out)
-        res_detail = self.shuffle(out) # [B, 3, 96, 96] ➔ 正解画像(GT)の 96x96 と完全シンクロ！
-
-        # 4. 🌟【鉄壁のグローバルスキップ合流】
-        # AIが弾き出してくれた res_detail の本物の最終形状(H, W)を直接ターゲットに指定して
-        # 入力画像 x を bilinear 拡大させ、キャンバスの大きさを 100% 完全自動同期させます！
-        target_h, target_w = res_detail.shape[2], res_detail.shape[3]
-        base_upscaled = F.interpolate(
-            x,
-            size=(target_h, target_w),
-            mode='bilinear',
-            align_corners=False
-        )
-
-        return base_upscaled + res_detail
-
+        # 128x128 同士の完璧な足し算をして返却！
+        return base_upscaled + res_upscaled
 
 # =====================================================================
 # 📦 2. 損失関数
@@ -340,9 +253,7 @@ class PyTorchSSIMLoss(nn.Module):
         
         sigma1_sq = F.conv2d(img1 ** 2, self.window, groups=self.channels) - mu1_sq
         sigma2_sq = F.conv2d(img2 ** 2, self.window, groups=self.channels) - mu2_sq
-        #sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
         sigma12 = F.conv2d(img1 * img2, self.window, groups=self.channels) - mu1_mu2
-
 
         ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
         
@@ -418,7 +329,7 @@ def calculate_orthogonal_loss(model, beta=1e-4):
     return beta * (ortho_loss / count)
 
 # =====================================================================
-# 📦 3. Windowsマルチプロセス安全・無限サンプラー
+# 3. Windowsマルチプロセス安全・無限サンプラー
 # =====================================================================
 class WindowsSafeInfiniteRandomSampler(Sampler):
     def __init__(self, data_source):
@@ -465,7 +376,7 @@ def worker_init_fn(worker_id):
 # 💾 4. 128px HDF5 直読み超高速Dataset (Cubic縮小・シングル劣化仕様)
 # =====================================================================
 class DIV2KH5Dataset(Dataset):
-    def __init__(self, h5_path, upscale_factor=4):
+    def __init__(self, h5_path, upscale_factor=2):
         super().__init__()
         self.h5_path = h5_path
         self.sf = upscale_factor  # 2 または 4
@@ -477,11 +388,11 @@ class DIV2KH5Dataset(Dataset):
             self.total_patches = len(f['patches'])
             self.h5_patch_size = f['patches'].shape[1]
 
-        # モデルへの入力解像度(LQ)をあなたの狙い通り「64x64」に完全固定！
+        # モデルへの入力解像度(LQ)をあなたの狙い通り「64x64」に固定！
         self.lq_size = self.h5_patch_size // self.sf
         
         # 倍率（sf）に応じて、正解画像(GT)が保持すべき正確なサイズを逆算
-        self.gt_size = self.lq_size * self.sf  
+        self.gt_size = self.lq_size * self.sf
 
         print(f"データセット初期化完了")
         print(f"   ➔ 設定倍率: x{self.sf} 超解像タスク")
@@ -496,167 +407,145 @@ class DIV2KH5Dataset(Dataset):
             self.h5_file = h5py.File(self.h5_path, 'r', swmr=True)
             self.patches_dataset = self.h5_file['patches']
 
-        # 1. 📦 HDF5から 128x128 のオリジナルパッチをクリーンに直読み [0 〜 255 の生BGR画像]
+        # 1. HDF5からオリジナルパッチを読み込み
         img_orig_np = self.patches_dataset[idx]
 
-        # =====================================================================
-        # 🌟【大正解の順序】：劣化を施す「前」に、128pxの段階でまず完璧にデータ拡張！
-        # =====================================================================
-        # これにより、拡張された後の高画質画像に対して、
-        # 正しい座標(0,0)からJPEGの8x8格子や異方性ボケが100%正確な物理法則で焼き付けられます！
-        if np.random.random() > 0.5: img_orig_np = np.ascontiguousarray(img_orig_np[:, ::-1, :]) # 左右反転
-        if np.random.random() > 0.5: img_orig_np = np.ascontiguousarray(img_orig_np[::-1, :, :]) # 上下反転
-        rot_k = np.random.randint(0, 4)
-        if rot_k > 0: img_orig_np = np.ascontiguousarray(np.rot90(img_orig_np, rot_k))           # 回転拡張
-
-        # 2. 拡張されきった最高画質のパッチを、そのまま正解ベース画像「img_gt_base」へ！
-        img_gt_base = img_orig_np.copy()  # のクリーンな生GT（BGR）
-
-        # 3. 本家公式レンジへのアジャスト：BGR ➔ RGB反転 ＆ [0.0 〜 1.0] への完全浮動小数点化！ [INDEX]
-        img_gt_rgb = cv2.cvtColor(img_gt_base, cv2.COLOR_BGR2RGB)
+        # 2. BGR ➔ RGB反転 ＆ [0.0 〜 1.0] 化
+        img_gt_rgb = cv2.cvtColor(img_orig_np, cv2.COLOR_BGR2RGB)
         img_gt_input = img_gt_rgb.astype(np.float32) / 255.0
 
-        img_lq_np, img_gt_np = blindsr.degradation_bsrgan_plus_32(
-            img_gt_input, 
-            sf=self.sf,
-            use_sharp=False
+        # 3. 🔥 RealSR用のブラインド劣化関数をそのまま実行
+        img_lq_np, img_gt_np = blindsr.degradation_bsrgan_32(
+            img_gt_input,
+            sf=self.sf
         )
 
-        # 4. 🔀 形状入れ替え（HWC ➔ CHW）を行ってテンソル化
-        # すべての劣化と拡張が終わった最高のデータです。末尾での /255.0 や反転は挟まず、ストレートにパック！ [INDEX]
-        img_gt = torch.from_numpy(np.ascontiguousarray(img_gt_np)).permute(2, 0, 1).float()
+        # 4. データオーグメンテーション
+        if np.random.random() > 0.5:
+            img_lq_np = np.ascontiguousarray(img_lq_np[:, ::-1, :])
+            img_gt_np = np.ascontiguousarray(img_gt_np[:, ::-1, :])
+        if np.random.random() > 0.5:
+            img_lq_np = np.ascontiguousarray(img_lq_np[::-1, :, :])
+            img_gt_np = np.ascontiguousarray(img_gt_np[::-1, :, :])
+            
+        rot_k = np.random.randint(0, 4)
+        if rot_k > 0:
+            img_lq_np = np.ascontiguousarray(np.rot90(img_lq_np, rot_k))
+            img_gt_np = np.ascontiguousarray(np.rot90(img_gt_np, rot_k))
+            
+        # 5. 🛠 【修正点】すでにRGBなので [:, :, ::-1] による再反転を廃止
+        # 高速にテンソル化してモデルにRGBのまま供給します
         img_lq = torch.from_numpy(np.ascontiguousarray(img_lq_np)).permute(2, 0, 1).float()
-
-        # 訓練ループの while 冒頭へ、完全シンクロした L 和 H が一寸の狂いもなく返ります！ [INDEX]
+        img_gt = torch.from_numpy(np.ascontiguousarray(img_gt_np)).permute(2, 0, 1).float()
         return img_lq, img_gt
 
 
 # =====================================================================
 # 🔍 6. 128px版・倍率自動可変型 検証関数 (Kodak24生フォルダ直接読み込み対応)
 # =====================================================================
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
 def validate_model(model, img_paths, upscale_factor=4, device=torch.device('cuda'), criterion_perceptual=None):
-
-    # 乱数状態の一時退避
-    py_random_state = random.getstate()
-    np_random_state = np.random.get_state()
-    
-    # 検証専用のマジックナンバー「42」で完全固定
-    random.seed(42)
-    np.random.seed(42)
-
     model.eval()
     psnr_list = []
-    lpips_list = []  # 🌟 LPIPS追加：スコア記録用リスト
+    lpips_list = []
 
     with torch.no_grad():
         for path in img_paths:
             img_gt_orig = cv2.imread(path, cv2.IMREAD_COLOR)
-            if img_gt_orig is None: continue
-            
+            if img_gt_orig is None: 
+                continue
+
+            # 1. 📏 オリジナルのサイズ取得（パディング前の純粋な正解サイズ）
             h_orig, w_orig, _ = img_gt_orig.shape
 
-            # 1. 🧱 16の倍数ミラーパディングガード（U-Netの割り切れ保証）
-            h_pad = (16 - h_orig % 16) % 16
-            w_pad = (16 - w_orig % 16) % 16
-            if h_pad != 0 or w_pad != 0:
-                img_gt_strict = cv2.copyMakeBorder(img_gt_orig, 0, h_pad, 0, w_pad, cv2.BORDER_REFLECT)
-            else:
-                img_gt_strict = img_gt_orig.copy()
-                
-            h_even, w_even, _ = img_gt_strict.shape
-
-            # 2. 🎨 [0.0 〜 1.0] の「純粋な RGB」にコンバート
-            img_gt_rgb = cv2.cvtColor(img_gt_strict, cv2.COLOR_BGR2RGB)
+            # BGR ➔ RGB変換 ＆ [0.0 〜 1.0] 化
+            img_gt_rgb = cv2.cvtColor(img_gt_orig, cv2.COLOR_BGR2RGB)
             img_gt_input = img_gt_rgb.astype(np.float32) / 255.0
 
-            # 🌟【超解像のベース縮小】
-            img = cv2.resize(
-                img_gt_input, 
-                (w_even // upscale_factor, h_even // upscale_factor), 
+            # 2. 📉 【スマートなRealSR用・固定劣化ロジック】
+            # ① 固定の軽いガウシアンぼかし
+            img_blurred = cv2.GaussianBlur(img_gt_input, (7, 7), 1.5)
+            
+            # ② Bicubic縮小（ここで一旦、オリジナルに準じた生のLQ画像を作成）
+            img_lq_raw = cv2.resize(
+                img_blurred, 
+                (w_orig // upscale_factor, h_orig // upscale_factor), 
                 interpolation=cv2.INTER_CUBIC
             )
 
-            # 🌟【検証専用スリム化劣化ループ】
-            shuffle_order = random.sample(range(13), 13)
-            poisson_prob, speckle_prob = 0.1, 0.1
+            # ③ 固定JPEG圧縮（品質75で焼き付け）
+            encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 75]
+            _, img_encoded = cv2.imencode('.jpg', (img_lq_raw * 255.0).astype(np.uint8), encode_param)
+            img_lq_raw = cv2.imdecode(img_encoded, cv2.IMREAD_COLOR).astype(np.float32) / 255.0
+            img_lq_raw = cv2.cvtColor(img_lq_raw, cv2.COLOR_BGR2RGB)
 
-            for i in shuffle_order:
-                # ぼかし処理（i=0, 1, 7, 8）
-                if i in (0, 1, 7, 8):
-                    img = blindsr.add_blur_32(img, upscale_factor)
+            # 3. 🎯 【このモデルの最重要コア：LQ段階での完璧なパディング】
+            # あなたのモデルは入力LQが「8の倍数」であれば、内部のUnshuffleとDown/Upが完璧にシンクロします
+            h_lq_raw, w_lq_raw, _ = img_lq_raw.shape
+            h_pad = (8 - h_lq_raw % 8) % 8
+            w_pad = (8 - w_lq_raw % 8) % 8
 
-                # ガウスノイズ処理（i=2, 9）
-                elif i in (2, 9):
-                    img = blindsr.add_Gaussian_noise_32(img)
+            if h_pad != 0 or w_pad != 0:
+                img_lq_ready = cv2.copyMakeBorder(img_lq_raw, 0, h_pad, 0, w_pad, cv2.BORDER_REFLECT)
+            else:
+                img_lq_ready = img_lq_raw.copy()
 
-                # ポアソンノイズ（i=3, 10）
-                elif i in (3, 10):
-                    if random.random() < poisson_prob:
-                        img = blindsr.add_Poisson_noise(img)
-
-                # スペックルノイズ（i=4, 11）
-                elif i in (4, 11):
-                    if random.random() < speckle_prob:
-                        img = blindsr.add_speckle_noise(img)
-
-                # JPEG圧縮ノイズ（i=6）
-                elif i == 6:
-                    img = blindsr.add_JPEG_noise(img)
-
-                # ※ i=5, 12 のISPモデルは検証では使わないため自動スキップ
-
-            # 最終JPEG圧縮ノイズを焼き付ける
-            img_lq_np = blindsr.add_JPEG_noise(img)
-
-            # 3. 🔀 形状入れ替え（HWC ➔ CHW）を行ってテンソル化
-            img_lq_tensor = torch.from_numpy(np.ascontiguousarray(img_lq_np)).permute(2, 0, 1).float()
+            # 4. 🔀 形状入れ替え（HWC ➔ CHW）を行ってテンソル化
+            img_lq_tensor = torch.from_numpy(np.ascontiguousarray(img_lq_ready)).permute(2, 0, 1).float()
             img_lq_tensor = img_lq_tensor.unsqueeze(0).to(device)
 
-            # 🚀 モデル推論（フルサイズの一枚絵のまま通過！）
+            # 🚀 モデル推論（4の倍数化された鉄壁のLQを投入！）
+            # これにより、モデルの出力は1ピクセルのバグもなく「img_lq_ready のジャスト2倍」で返ってきます！
             output_tensor = model(img_lq_tensor)
+            output_tensor = output_tensor.clamp(0.0, 1.0)
             
-            # 【LPIPS用のテンソルキープ】
-            # 後処理で削る前の、モデルから出てきた直後の浮動小数点テンソル[0.0 ~ 1.0]をクローン
-            sr_lpips_in = output_tensor.clone().clamp(0.0, 1.0)
-            
-            # 後処理：バッチ次元解除 ➔ クリップ ➔ HWCに戻して NumPy 配列へ
-            output_tensor = output_tensor.squeeze(0).cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
-            img_sr_np = (output_tensor * 255.0).round().astype(np.uint8)
-            
-            # RGB ➔ BGRに戻して元のOpenCVパイプラインへ引き戻す
-            img_sr_np = np.ascontiguousarray(img_sr_np[:, :, ::-1])
+            # 5. ✂️ 【数学的に正しい正確なスライスカット（リサイズ排除）】
+            # モデルから出た画像（パディング込みの2倍サイズ）から、後ろの余白分を綺麗に削ぎ落とします
+            # パディングした分（h_pad）が、超解像によって2倍（upscale_factor）になって出力されているため、その分をカット
+            h_cut = h_pad * upscale_factor
+            w_cut = w_pad * upscale_factor
 
-            # 4. 🌟【完璧なスライスカット】：upscale_factorの座標へジャストカット復元
-            if h_pad != 0 or w_pad != 0:
-                img_sr_np = img_sr_np[0:h_orig * upscale_factor, 0:w_orig * upscale_factor, :]
-                img_gt_final = img_gt_orig
-            else:
-                img_gt_final = img_gt_strict
+            # テンソル側から「余白を削ぎ落とした、純粋な拡大画像」をスライス抽出
+            # これにより、サイズは自動的かつ完璧に（h_lq_raw * 2）＝ オリジナル正解画像の解像度と一致します！
+            h_sr_pad, w_sr_pad = output_tensor.shape[2], output_tensor.shape[3]
+            sr_final_tensor = output_tensor[:, :, 0 : h_sr_pad - h_cut, 0 : w_sr_pad - w_cut]
 
-            # 厳密なY-PSNR計算 (境界の 8px を除外して測定)
-            psnr = util.calculate_y_channel_psnr(img_sr_np, img_gt_final, border=8)
+            # PSNR計算用にNumPy（BGR）へ変換
+            output_np = sr_final_tensor.squeeze(0).cpu().permute(1, 2, 0).numpy()
+            img_sr_final_bgr = (output_np * 255.0).round().astype(np.uint8)
+            img_sr_final_bgr = cv2.cvtColor(img_sr_final_bgr, cv2.COLOR_RGB2BGR)
+            
+            # 正解画像は、パディング前のピュアなオリジナル画像をそのまま指定
+            img_gt_final_bgr = img_gt_orig
+
+            # 厳密なY-PSNR計算 (これでサイズは完全に一致し、リサイズによる画質劣化も一切ありません)
+            psnr = util.calculate_y_channel_psnr(img_sr_final_bgr, img_gt_final_bgr, border=4)
             psnr_list.append(psnr)
 
-            # =====================================================================
-            # 🌟【LPIPS（知覚損失）のサイズ不一致を完全封殺して計算】
-            # =====================================================================
-            # 正解画像（img_gt_strict）をテンソル化し、モデル出力（sr_lpips_in）と縦横サイズを「完璧に一致」させます
-            gt_lpips_tensor = torch.from_numpy(np.ascontiguousarray(img_gt_input)).permute(2, 0, 1).float()
-            gt_lpips_in = gt_lpips_tensor.unsqueeze(0).to(device)
+            # 6. 🌟【LPIPS（知覚損失）の正確な計算】
+            if criterion_perceptual is not None:
+                # 比較対象（GT）のオリジナルをRGBテンソル化
+                img_gt_orig_rgb = cv2.cvtColor(img_gt_orig, cv2.COLOR_BGR2RGB)
+                gt_lpips_np = img_gt_orig_rgb.astype(np.float32) / 255.0
+                gt_lpips_tensor = torch.from_numpy(np.ascontiguousarray(gt_lpips_np)).permute(2, 0, 1).float()
+                gt_lpips_in = gt_lpips_tensor.unsqueeze(0).to(device)
 
-            # LPIPSネットワークに入力して評価 (範囲を LPIPS の仕様 [-1.0 ~ 1.0] に内部変換)
-            sr_lpips_norm = sr_lpips_in * 2.0 - 1.0
-            gt_lpips_norm = gt_lpips_in * 2.0 - 1.0
-            
-            perceptual_loss = criterion_perceptual(sr_lpips_norm, gt_lpips_norm).mean().item()
-            lpips_list.append(perceptual_loss)
+                # スライス済みのピュアなSRテンソルをそのまま仕様に合わせてスケール変換
+                sr_lpips_norm = sr_final_tensor * 2.0 - 1.0
+                gt_lpips_norm = gt_lpips_in * 2.0 - 1.0
 
-    # 【乱数の完全復元リレー】
-    random.setstate(py_random_state)
-    np.random.set_state(np_random_state)
+                lpips_score = criterion_perceptual(sr_lpips_norm, gt_lpips_norm).mean().item()
+                lpips_list.append(lpips_score)
 
-    model.train() 
-    return np.mean(psnr_list), np.mean(lpips_list)
+    model.train()
+    mean_psnr = np.mean(psnr_list) if psnr_list else 0.0
+    mean_lpips = np.mean(lpips_list) if lpips_list else 0.0
+    return mean_psnr, mean_lpips
+
 
 """
 # --------------------------------------------
@@ -668,7 +557,7 @@ from torch.optim.lr_scheduler import _LRScheduler
 
 class CustomMultiStepLR(_LRScheduler):
     """
-    🌟 【PyTorch公式の IndexError バグを完全消滅させる、鉄壁のカスタムスケジューラー】
+    🌟 【PyTorch公式の IndexError バグを消滅させる、カスタムスケジューラー】
     イテレーションベースで数万歩走らせても、bisect（二分探索）を使うことで、
     100%安全に、かつミリ単位で正確にマイルストーンでの 1/10 減衰を実行します。
     """
@@ -681,132 +570,103 @@ class CustomMultiStepLR(_LRScheduler):
         count = bisect.bisect_right(self.milestones, self.last_epoch)
         return [base_lr * (self.gamma ** count) for base_lr in self.base_lrs]
 
-"""
+import matplotlib.pyplot as plt
+import torch
+
 # ==========================================
-# 訓練メインパイプライン
-# テップ3での「画質」の注目
-#   ポイントステップ3が始まると、モデルは建物（レンガ・コンクリート）、植物（木の葉・芝生）、衣服の繊維といった、自然界や日常にある具体的な「凸凹の
-#   ディテール（高周波成分）」を劇的に描き直すようになります。学習が進むにつれて（特に最初のマイルストーンである28,000歩を越えたあたりから）、
-#   写真の「ザラッとしたリアルな空気感」が宿り始めます
+# 🏃 1. 訓練メインパイプライン（関数化）
 # ==========================================
-"""
 def main():
     """
-    KAIR方式（完全イテレーション管理）
+    KAIR方式（イテレーション管理）
     """
-    is_transfer_learning = True  # 💡TrueにするとFlickr2K用の転移学習モードに自動切替
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    is_resume = False             # 途中から再開する場合は True にする
+
     upscale_factor = 4
 
-    real_batch_size = 8           # VRAM制限に合わせた物理サイズ
+    real_batch_size = 32           # VRAM制限に合わせた物理サイズ
     virtual_batch_size = 32       # BatchNorm2dが最高に安定する理想のバッチサイズ
     accumulation_steps = virtual_batch_size // real_batch_size
 
-    updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に完全固定
-    epochs = 400              # 総アップデート数 40,000回 (100回 × 400エポック)
+    updates_per_epoch = 100    # 1エポックあたりの重み更新回数を「100回」に固定
+    epochs = 800              # 総アップデート数 100,000回 (100回 × 1000エポック)
     total_updates = epochs * updates_per_epoch
-    warmup_iters = 0
-    base_lr = 3e-6 
-    lambda_L1 = 0.85
-    lambda_ssim = 0.1
-    lambda_lpips = 0.05
+    warmup_iters = 40 * updates_per_epoch       # 5,000回 (50エポック分)
+
+    base_lr = 3e-4
+
+    lambda_L1 = 1.0
+    lambda_ssim = .0
 
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    suffix = "ost" if is_transfer_learning else "div2k"
-    checkpoint_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_latest.pth")
-    best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_2x_{suffix}_best.pth")
-
-    # 🌟 KAIR方式：再開（Resume）用フラグ
-    is_resume = True              # 途中から再開する場合は True にする
-    
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = FFD_NAF_U_Net_SR_X4().to(device)
-    criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
-    # 🌟 LPIPS追加：VGGバックボーンのLPIPS評価器を生成（評価モード、GPUへ）
-    criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
-    criterion_ssim = PyTorchSSIMLoss(window_size=11).to(device)
-
-    milestones_iters = [
-        int(total_updates * 0.70),  # 70%（2.8万回）: 3e-6 ➔ 3e-7
-        int(total_updates * 0.90)   # 90%（3.6万回）: 3e-7 ➔ 3e-8（完全な収束）
-    ]
-
-    # 直交化を完全に停止するアップデート回数（最初のマイルストーンでロック）
-    orth_stop_updates = milestones_iters[0]
-
-    # オプティマイザ
-    optimizer = optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
-
-    # 💡 ウォームアップは不要なので、直接メインの MultiStepLR を適用
-    scheduler = CustomMultiStepLR(
-        optimizer, 
-        milestones=milestones_iters, 
-        gamma=0.1
-    )
-
-    if is_resume:
-        # パターン1: 完全な続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/final_ost_texture_blend_p128.h5", upscale_factor=upscale_factor)
-        print(f"🌱 ステップ3専用データセット (x{upscale_factor}超解像) 学習を開始します。")
-        if os.path.exists(checkpoint_path):
-            print(f"🔄 中断データ(Resume)を検出しました。完全復元を開始します: {checkpoint_path}")
-            checkpoint = torch.load(checkpoint_path, map_location=device)
-            model.load_state_dict(checkpoint['model_state_dict'])
-            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])  # 👈 ここで一度古い state_dict がロードされますが...
-            start_epoch = checkpoint['epoch'] + 1
-            best_lpips = checkpoint['best_lpips']
-
-            print(f"   ➔ 🛠️ 復元成功: Epoch {checkpoint['epoch']} の状態から学習を再開します。 (Best: {best_lpips:.4f})")
-        else:
-            raise FileNotFoundError(f"❌ 再開用ファイル(checkpoint_path)が見つかりません: {checkpoint_path}")
-
-    elif is_transfer_learning:
-        # パターン2: 前フェーズからの引き継ぎ（モデルの重みだけを一番最初にロード）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/final_ost_texture_blend_p128.h5", upscale_factor=upscale_factor)
-        model_load_path = os.path.join(checkpoint_dir, "naflk_unet_realSR_4x_flickr2k_best.pth")
-        
-        if os.path.exists(model_load_path):
-            print(f"ステップ2の重みを確定・コピーロードしました: {model_load_path}")
-            
-            # 💡【修正】一度チェックポイントとして辞書を読み込む
-            checkpoint = torch.load(model_load_path, map_location=device)
-            
-            # 💡【修正】辞書から 'model_state_dict' を安全に抽出してモデルに流し込む
-            if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-                model.load_state_dict(checkpoint['model_state_dict'])
-            else:
-                model.load_state_dict(checkpoint) # 素の重みだった場合の保険
-                
-        else:
-            raise FileNotFoundError(f"❌ 転移学習元の重みファイルが見つかりません: {model_load_path}")
-            
-        print(f"🔄 ステップ3 OSTと汎用ブレンド (x{upscale_factor}超解像) 転移学習を開始します。")
-        start_epoch = 1
-        best_lpips = float('inf')
-    else:
-        # パターン3: まったくの最初から（スクラッチ学習）
-        dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
-        #div2k_dataset = DIV2KH5Dataset(h5_path="E:/datasets/div2k_train_patches128.h5", upscale_factor=upscale_factor)
-        #dataset = DIV2KH5Dataset(h5_path="E:/datasets/flickr2k_128px_vgg_high_info.h5", upscale_factor=upscale_factor)
-        #dataset = torch.utils.data.ConcatDataset([div2k_dataset, flickr_lite_dataset])
-        print(f"🌱 【フェーズ1】DF2K (x{upscale_factor}超解像) スクラッチ学習を開始します。")
-        start_epoch = 1
-        best_lpips = float('inf')
+    checkpoint_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_4x_div2k_latest.pth")
+    best_model_path = os.path.join(checkpoint_dir, f"naflk_unet_realSR_4x_div2k_best.pth")
 
     # DataLoaderの構築
-    # dataset = DIV2KH5Dataset(h5_path=h5_path, upscale_factor=upscale_factor)
+    dataset = DIV2KH5Dataset(h5_path='E:/datasets/div2k_train_patches128_600.h5', upscale_factor=upscale_factor)
     sampler = WindowsSafeInfiniteRandomSampler(dataset)
     train_loader = DataLoader(
         dataset=dataset, batch_size=real_batch_size, sampler=sampler,
         num_workers=2, worker_init_fn=worker_init_fn, pin_memory=True, drop_last=True
     )
     data_iter = iter(train_loader)
-    val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Kodak24', '*.png')))
+    val_img_paths = sorted(glob.glob(os.path.join('E:/datasets/Set5', '*.png')))
+
+    model = FFD_NAF_U_Net_SR_X4().to(device)
+    criterion_L1 = CharbonnierLoss(eps=1e-6).to(device)
+    criterion_ssim = PyTorchSSIMLoss(window_size=7).to(device)
+    criterion_perceptual = lpips.LPIPS(net='vgg').to(device).eval()
+    
+    # 🌟 【新設計】MultiStepLR 用のマイルストーン（アップデート回数基準）の作成
+    # 80,000アップデートに対して、[4.8万歩, 6.4万歩] で落とします。
+    milestones_iters = [
+        int(total_updates * 0.60),  # 60%  (48,000) ➔ （暗記ピーク）一気に 1/10（3e-5）へ急降下させ、過学習の壁を粉砕！
+        int(total_updates * 0.80)   # 80%  (64,000) ➔ さらに 1/10（3e-6）の超精密デバッグモードへ急降下
+    ]
+
+    # ベースとなるオプティマイザ（AdamW）
+    optimizer = optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
+
+    # ウォームアップ（4,000回更新かけて直線的に 3e-5 から 3e-4 まで優しく立ち上げる）
+    scheduler_wu = lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_iters)
+    # 48000 - 4000 = 44000歩 / 64000 - 4000 = 60000歩 ...
+    scheduler_main = CustomMultiStepLR(
+        optimizer, 
+        milestones=[m_iter - warmup_iters for m_iter in milestones_iters], 
+        gamma=0.1
+    )
+    # 合体（切り替えポイントを、確実に『5000イテレーション目』にロック！）
+    scheduler = lr_scheduler.SequentialLR(
+        optimizer, 
+        schedulers=[scheduler_wu, scheduler_main], 
+        milestones=[warmup_iters]
+    )
+
+    start_epoch = 1
+    best_psnr = 0.0
+
+    if is_resume:
+       # パターン1: 続きからの再開（モデル、オプティマイザ、スケジューラを最後に全ロード）
+       resume_path = os.path.join(checkpoint_dir, 'naflk_unet_realSR_4x_div2k_latest.pth')
+       if os.path.exists(resume_path):
+           print(f"🔄 中断データ(Resume)を検出しました。復元を開始します: {resume_path}")
+           checkpoint = torch.load(resume_path, map_location=device)
+           model.load_state_dict(checkpoint['model_state_dict'])
+           optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+           scheduler.load_state_dict(checkpoint['scheduler_state_dict'])  # 👈 ここで一度古い state_dict がロードされますが...
+           start_epoch = checkpoint['epoch'] + 1
+           best_psnr = checkpoint['best_psnr']
+
+           print(f"   ➔ 🛠️ 復元成功: Epoch {checkpoint['epoch']} の状態から学習を再開します。 (Best: {best_psnr:.4f})")
+       else:
+           raise FileNotFoundError(f"❌ 再開用ファイル(resume_path)が見つかりません: {resume_path}")
 
     # 視覚化ツールの初期化
-    writer = SummaryWriter('runs/ost')
+    writer = SummaryWriter('runs/div2k')
     global_update_count = (start_epoch - 1) * updates_per_epoch
 
     # 訓練ループ本体
@@ -815,8 +675,8 @@ def main():
         
         # 🌟 このエポック（100回更新分）の平均を出すための積算カウンター
         running_loss = 0.0
-        running_lpips_sum = 0.0
-        running_lpips_last = 0.0
+        running_ssim_sum = 0.0
+        running_ssim_last = 0.0
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -830,31 +690,25 @@ def main():
         while update_step < updates_per_epoch:
             img_lq, img_gt = next(data_iter)
             img_lq, img_gt = img_lq.to(device), img_gt.to(device)
-
+                
             # 1. 順伝播 ＆ 勾配累積のスケール補正
             output = model(img_lq)
-            base_loss = criterion_L1(output, img_gt)
-            running_loss += base_loss.item()
 
-            is_ssim_phase = True
+            base_loss = criterion_L1(output, img_gt)
+
+            is_ssim_phase = False
             if is_ssim_phase:
                 ssim_loss = criterion_ssim(output, img_gt)
             else:
                 ssim_loss = torch.tensor(0.0, device=device)
 
-            is_lpips_phase = True
-            if is_lpips_phase:
-                out_lpips = output * 2.0 - 1.0
-                gt_lpips = img_gt * 2.0 - 1.0
+            total_loss = (lambda_L1 * base_loss) + (lambda_ssim * ssim_loss)
 
-                per_loss = criterion_perceptual(out_lpips, gt_lpips).mean()
-                running_lpips_sum += per_loss.item()
-                running_lpips_last = per_loss.item()  # 直近の値を保持
-            else:
-                per_loss = 0.0
+            (total_loss / accumulation_steps).backward()
 
-            total_loss = (lambda_L1 * base_loss) + (lambda_ssim * ssim_loss) + (lambda_lpips * per_loss)
-            (total_loss / accumulation_steps).backward() 
+            running_loss += base_loss.item()
+            running_ssim_sum += ssim_loss.item()
+            running_ssim_last = ssim_loss.item()  # 直近の値を保持
 
             accum_count += 1
 
@@ -880,8 +734,8 @@ def main():
                 # tqdmプログレスバーを1進め、右端の生ログを更新
                 pbar.update(1)
                 pbar.set_postfix({
-                    "L1": f"{base_loss.item():.4f}",
-                    "LPIPS": f"{running_lpips_last:.5f}"
+                    "Loss": f"{base_loss.item():.4f}",
+                    "SSIM": f"{running_ssim_last:.5f}"
                 })
 
         # barを閉じる
@@ -893,49 +747,49 @@ def main():
         # 100回更新に要した全データロード回数（400回分）で割って完璧な平均値を出す
         actual_data_steps = updates_per_epoch * accumulation_steps  # 400
         avg_loss = running_loss / actual_data_steps
-        avg_lpips = running_lpips_sum / actual_data_steps
+        avg_ssim = running_ssim_sum / actual_data_steps
 
         # TensorBoardへエポック平均をプロット
         writer.add_scalar('Loss/Train_L1_Epoch', avg_loss, epoch)
-        writer.add_scalar('Loss/Train_lpips_Epoch', avg_lpips, epoch)
+        writer.add_scalar('Loss/Train_SSIM_Epoch', avg_ssim, epoch)
 
         current_total_updates = epoch * updates_per_epoch
 
-        # 🌟 4000の倍数、または最終エポック（epoch=999）の終了時にカチッと100%完全同期発動！
-        if current_total_updates % 4000 == 0 or epoch == epochs:
-            print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Kodak24検証を開始します...")
+        # 🌟 2000の倍数、または最終エポック（epoch=999）の終了時にカチッと同期！
+        if current_total_updates % 2000 == 0 or epoch == epochs:
+            print(f"\n🔮 [定期精密検査] 総 {current_total_updates:,} アップデート到達。Set5検証を開始します...")
             
-            # シードロック安全ガード付きの検証関数を呼び出し [INDEX]
+            # シードロック安全ガード付きの検証関数を呼び出し
             val_psnr, val_lpips = validate_model(model, val_img_paths, upscale_factor, device, criterion_perceptual)
-            writer.add_scalar('Val/PSNR_Kodak24_Iter', val_psnr, current_total_updates)
-            writer.add_scalar('Val/LPIPS_Kodak24_Iter', val_lpips, current_total_updates)
+            writer.add_scalar('Val/PSNR_Iter', val_psnr, current_total_updates)
+            writer.add_scalar('Val/LPIPS_Iter', val_lpips, current_total_updates)
             print(f"Validation - PSNR: {val_psnr:.2f} dB, LPIPS: {val_lpips:.4f}")
             # print(f"📊 [検証結果] Val PSNR: {val_psnr:.3f}dB (ベスト記録: {best_psnr:.3f}dB)")
 
             # ベストスコアの更新・最高重みの保存判定（LPIPS基準）
-            if val_lpips < best_lpips:
-                best_lpips = val_lpips
+            if val_psnr > best_psnr and current_total_updates >= 40000:
+                best_psnr = val_psnr
                 torch.save(model.state_dict(), best_model_path)
-                print(f"🌟 最高知覚画質更新！ベストモデルをドライブへ保存しました (Best LPIPS: {best_lpips:.4f})")
+                print(f"🌟 最高知覚画質更新！ベストモデルをドライブへ保存しました (Best PSNR: {best_psnr:.4f})")
         else:
-            # 4000の倍数以外の中間エポック（39周分）は重い処理を完全にスキップ！
-            val_lpips = best_lpips
+            # 4000の倍数以外の中間エポック（39周分）は重い処理をスキップ！
+            val_psnr = best_psnr
 
         # 毎エポック終了時の美しいコンソール進捗ログ（表示は人間直感の「1〜1000」で表示）
         curr_lr = optimizer.param_groups[0]['lr']
-        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | avg_loss: {avg_loss:.6f} | avg_lpips: {avg_lpips:.6f}")
+        print(f"✅ Epoch [{epoch}/{epochs}] (総更新: {current_total_updates:,}歩) | LR: {curr_lr:.7f} | Loss: {avg_loss:.6f} | SSIM: {avg_ssim:.6f}")
 
-        # 中断・再開用のチェックポイントを毎エポック確実に上書き保存（熱暴走・切断対策）
+        # 中断・再開用のチェックポイントを保存（熱暴走・切断対策）
         torch.save({
             'epoch': epoch,
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'scheduler_state_dict': scheduler.state_dict(),
-            'best_lpips': best_lpips
+            'best_psnr': best_psnr
         }, checkpoint_path)
 
     # 最終モデルの保存
-    final_path = os.path.join(checkpoint_dir, f"naflk_sr_{suffix}_final.pth")
+    final_path = os.path.join(checkpoint_dir, f"naflk_sr_div2k_final.pth")
     torch.save(model.state_dict(), final_path)
     print(f"✨ フェーズ完了！ 最終モデル保存先: {final_path}")
 
