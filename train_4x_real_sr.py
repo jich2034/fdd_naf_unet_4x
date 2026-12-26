@@ -100,8 +100,8 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         super().__init__()
         self.sf = 4  # 4倍超解像
 
-        # 1. 4倍Unshuffleにより、入力の3ch画像(32x32)は 3 * 4^2 = 48ch へ超凝縮！
-        # 入力 32x32 ➔ 内部空間は圧縮した「8x8 (48ch)」からスタートします。
+        # 1. 4倍Unshuffleにより、入力の3ch画像(36x36)は 3 * 4^2 = 48ch へ超凝縮！
+        # 入力 36x36 ➔ 内部空間は圧縮した「9x9 (48ch)」からスタートします。
         self.unshuffle = nn.PixelUnshuffle(downscale_factor=self.sf)
         in_ch = in_channels * (self.sf ** 2) # 3 * 16 = 48ch
 
@@ -114,28 +114,20 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
             LayerNorm2d(features)
         )
 
-        # 1階層目 (解像度: 8x8、features=96、2連ブロック)
+        # 1階層目 (解像度: 9x9、features=96、6連ブロック)
         self.enc = nn.Sequential(*[LargeKernelBlock(features) for _ in range(6)])
-        self.down = Downsample(features) # 96ch ➔ 192ch (8x8 ➔ 4x4 へ縮小)
+        self.down = Downsample(features) # 96ch ➔ 192ch (9x9 ➔ 4x4 へ縮小)
 
         # 最深ボトルネック (解像度: 4x4、最大チャンネル数: 192ch、4連ブロックで濃厚に学習)
         self.bottleneck = nn.Sequential(*[LargeKernelBlock(features * 2) for _ in range(4)])
 
-        # デコーダー階層 (解像度: 4 ➔ 8、192ch ➔ 96ch)
+        # デコーダー階層 (解像度: 4x4 ➔ 8x8、直後の補間で 9x9 に整合、192ch ➔ 96ch、6連ブロック)
         self.up = nn.ConvTranspose2d(features * 2, features, kernel_size=2, stride=2, bias=True)
         self.dec_conv = nn.Conv2d(features * 2, features, kernel_size=1, bias=True)
         self.dec = nn.Sequential(*[LargeKernelBlock(features) for _ in range(6)])
 
-        # 3. 出力層（4倍 PixelShuffle により、一気に 128x128 全面へ復元！）
-        # 3ch * (4^2) = 48チャンネル
-        #self.tail = nn.Sequential(
-        #    nn.Conv2d(features, features, kernel_size=3, padding=1, bias=True),
-        #    LayerNorm2d(features),
-        #    nn.Conv2d(features, out_channels * (self.sf ** 2), kernel_size=3, padding=1, bias=True)
-        #)
-
         # 3 出力層　グリッドレス・テール構造
-        # 拡大された32x32（パッチ時）の特徴マップの境界段差を、3x3の畳み込み層で滑らかに「アイロンがけ」して、ピュアな3ch残差エッジを削り出します。
+        # 拡大された36x36（パッチ時）の特徴マップの境界段差を、3x3の畳み込み層で滑らかに「アイロンがけ」して、ピュアな3ch残差エッジを削り出します。
         self.tail = nn.Sequential(
             nn.Conv2d(features, features, kernel_size=3, padding=1, bias=True),
             LayerNorm2d(features),
@@ -158,10 +150,11 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
 
         # デコーダー合流
         out = self.up(out)           # [B, 96, 8, 8]
-        if out.shape[2:] != s.shape[2:]:
-            out = F.interpolate(out, size=s.shape[2:], mode='bilinear', align_corners=False)
-            
-        out = torch.cat([out, s], dim=1) # [B, 128, 9, 9] ➔ 安全に合流！
+        # if out.shape[2:] != s.shape[2:]:
+        #     out = F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)
+        out = F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)
+
+        out = torch.cat([out, s], dim=1) # [B, 192, 9, 9] ➔ 安全に合流！
         out = self.dec_conv(out)
         out = self.dec(out)
 
