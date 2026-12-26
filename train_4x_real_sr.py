@@ -136,8 +136,6 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         #self.shuffle = nn.PixelShuffle(upscale_factor=self.sf)
 
     def forward(self, x):
-        b, c, h, w = x.shape  # x: [B, 3, 36, 36]
-
         # 1. 4倍Unshuffle
         x_unshuffled = self.unshuffle(x)
 
@@ -152,7 +150,8 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         out = self.up(out)           # [B, 96, 8, 8]
         # if out.shape[2:] != s.shape[2:]:
         #     out = F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)
-        out = F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)
+        if self.training and out.shape[2:] != s.shape[2:]:
+            out = F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)
 
         out = torch.cat([out, s], dim=1) # [B, 192, 9, 9] ➔ 安全に合流！
         out = self.dec_conv(out)
@@ -162,22 +161,17 @@ class FFD_NAF_U_Net_SR_X4(nn.Module):
         out_upscaled = F.interpolate(out, scale_factor=self.sf, mode='nearest')
         res_detail = self.tail(out_upscaled) # ➔ [B, 3, 36, 36]
 
-        target_h = x.shape[2] * self.sf  # 4倍の縦サイズを計算
-        target_w = x.shape[3] * self.sf  # 4倍の横サイズを計算
-
         res_upscaled = F.interpolate(
-            res_detail, 
-            size=(target_h, target_w), 
-            mode='bilinear', 
-            align_corners=False
+            res_detail,
+            scale_factor=self.sf,
+            mode="bilinear",
+            align_corners=False,
         )
-
-        # 生の低解像画像 x を4倍のサイズにアジャスト
         base_upscaled = F.interpolate(
-            x, 
-            size=(target_h, target_w), 
-            mode='bilinear', 
-            align_corners=False
+            x,
+            scale_factor=self.sf,
+            mode="bilinear",
+            align_corners=False,
         )
         # 144x144 同士の完璧な足し算をして返却！
         return base_upscaled + res_upscaled
