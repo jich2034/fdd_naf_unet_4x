@@ -8,6 +8,7 @@ Export and verification scripts for converting the PyTorch 4x super-resolution m
 | :--- | :--- |
 | Model class | `FFD_NAF_U_Net_SR_X4` (`in_channels=3`, `out_channels=3`, `features=96`) |
 | Scale factor | `4x` (e.g., `36x36` -> `144x144`, `256x256` -> `1024x1024`) |
+| Depthwise kernel size | `k=5` in `LargeKernelBlock` |
 | Input / Output range | `float32`, `[0.0, 1.0]` (`torch.clamp` exported as ONNX `Clip`) |
 | Input / Output names | `input_img` / `output_img` (`NCHW`, dynamic `batch_size`, height, width) |
 | ONNX opset | `14` (`do_constant_folding=True`) |
@@ -59,8 +60,46 @@ flowchart TB
 
     Row1 --> Row2
 ```
+### LargeKernelBlock Structure
+```mermaid
+flowchart TB
+    classDef io fill:#f3f4f6,stroke:#4b5563,stroke-width:1.5px,color:#111827,font-weight:bold;
+    classDef conv fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef norm fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f;
+    classDef gate fill:#f3e8ff,stroke:#9333ea,stroke-width:1.5px,color:#581c87;
+    classDef op fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12,font-weight:bold;
+    classDef skip fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:4 3,color:#334155;
 
-In the decoder skip connection, the Python conditional `if out.shape[2:] != s.shape[2:]:` is removed so that `F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)` always runs. This prevents shape mismatch errors caused by constant boolean folding during ONNX tracing when `dynamic_axes` is enabled.
+    subgraph Part1["Spatial Mixing & Gating"]
+        direction LR
+        X["Input x<br/>(C ch)"]:::io
+        DW["DWConv k×k<br/>(X2: k=7, X4: k=5)"]:::conv
+        LN1["LN"]:::norm
+        C1["Conv 3×3<br/>(2C ch)"]:::conv
+        LN2["LN"]:::norm
+        SG["SimpleGate<br/>(C ch)"]:::gate
+
+        X --> DW --> LN1 --> C1 --> LN2 --> SG
+    end
+
+    subgraph Part2["Channel Attention & Residual"]
+        direction LR
+        FromSG["From SimpleGate<br/>(C ch)"]:::skip
+        CA["Channel Attention<br/>(GAP → Conv1×1 → SG → Conv1×1 → Sigmoid)"]:::gate
+        C2["Conv 3×3<br/>(C ch)"]:::conv
+        LN3["LN"]:::norm
+        SkipX["Residual Skip<br/>from Input x (C ch)"]:::skip
+        Add(("⊕<br/>Add")):::op
+        Y["Output<br/>(C ch)"]:::io
+
+        FromSG --> CA --> C2 --> LN3 --> Add --> Y
+        SkipX -.-> Add
+    end
+
+    Part1 --> Part2
+```
+
+> `LN`: `LayerNorm2d` (implemented internally with `GroupNorm(num_groups=4)`).
 
 ## Visual Comparison
 
@@ -135,5 +174,17 @@ python test_openvino_fixed_no_patch.py
 
 Place `realSR_df2k_s36k5_naf_unet_4x.onnx` inside `4x/` before running verification or inference scripts.
 
-* **Google Drive (mirror)**: `https://drive.google.com/file/d/1O8gEDczTQbw7XzSmOS197SrRaVEIOXbE/view?usp=sharing`
+* **Google Drive **: `https://drive.google.com/file/d/1O8gEDczTQbw7XzSmOS197SrRaVEIOXbE/view?usp=sharing`
 * **SHA-256**: `5db26a4ce4223de6e8d67f8a98ab13633762359ced5c124e9036cf04f294664d`
+
+## License
+
+* **Repository code**: Licensed under the MIT License (see `LICENSE`). Training checkpoints (`.pth`, `.ckpt`) are not distributed in this repository.
+* **Published ONNX models (`.onnx`)**: Trained on `DIV2K` and `Flickr2K`. Because `DIV2K` is restricted to **academic research purposes only**, please use the published `.onnx` models for academic research and non-commercial purposes only, in accordance with both datasets' terms.
+* **Dataset (`DIV2K`)**: Not included in this repository. Made available for **academic research purposes only**; copyright for all images belongs to their original owners. Users must obtain the dataset separately from the official distribution page and follow its terms.
+* **Dataset (`Flickr2K`)**: Not included in this repository. Images were collected via the Flickr API, and copyright belongs to their original owners. Users must obtain the dataset separately from the official distribution page (`LimBee/NTIRE2017`) and comply with its terms.
+
+## References
+
+* Eirikur Agustsson and Radu Timofte, *"NTIRE 2017 Challenge on Single Image Super-Resolution: Dataset and Study,"* CVPR Workshops 2017 (DIV2K).
+* Bee Lim, Sanghyun Son, Heewon Kim, Seungjun Nah, and Kyoung Mu Lee, *"Enhanced Deep Residual Networks for Single Image Super-Resolution,"* CVPR Workshops 2017 (Flickr2K).
