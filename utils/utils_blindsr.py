@@ -816,7 +816,7 @@ def degradation_bsrgan_32(img, sf=4, lq_patchsize=72, isp_model=None):
 
 def degradation_bsrgan_32b(img_hq, sf=4):
     """
-    【プランB（事前パッチ用）】BSRGANシンプルな拡張劣化モデル。
+    BSRGANシンプルな拡張劣化モデル。
     すでに128x128等に分割されたHQ画像から、安全に32x32等のLQ画像を生成します。
     ----------
     引数:
@@ -867,7 +867,7 @@ def degradation_bsrgan_32b(img_hq, sf=4):
 
 def degradation_bsrgan_plus_32(img_hq, sf=4, shuffle_prob=0.5, use_sharp=False, isp_model=None):
     """
-    【プランB（事前パッチ用）】BSRGANとReal-ESRGANを組み合わせた拡張劣化モデル。
+    BSRGANとReal-ESRGANを組み合わせた拡張劣化モデル。
     すでに128x128等に分割されたHQ画像から、安全に32x32等のLQ画像を生成します。
     ----------
     引数:
