@@ -51,13 +51,12 @@ flowchart TB
         Add(("⊕<br/>Add")):::op
         Out["Output (SR)<br/>3×144×144"]:::io
 
-        Up --> Cat --> DecConv --> Dec --> TailUp --> Tail --> ResUp --> Add --> Out
-        BaseUp --> Add
+        FromBot --> Up --> Cat --> DecConv --> Dec --> TailUp --> Tail --> ResUp --> Add --> Out
+        SkipEnc -.-> Cat
+        SkipIn -.-> BaseUp --> Add
     end
 
-    Bot --> Up
-    Enc -- "U-Net Skip (96ch)" --> Cat
-    In -- "Global Skip" --> BaseUp
+    Row1 --> Row2
 ```
 
 In the decoder skip connection, the Python conditional `if out.shape[2:] != s.shape[2:]:` is removed so that `F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)` always runs. This prevents shape mismatch errors caused by constant boolean folding during ONNX tracing when `dynamic_axes` is enabled.
