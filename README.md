@@ -14,9 +14,51 @@ Export and verification scripts for converting the PyTorch 4x super-resolution m
 | Checkpoint | `checkpoints/naflk_sr_df2k36_final.pth` |
 | Exported ONNX | `realSR_df2k_s36k5_naf_unet_4x.onnx` |
 
+
 ## Architecture
 
-<!-- Insert your architecture diagram (Mermaid block or image link) here -->
+```mermaid
+flowchart TB
+    classDef io fill:#f3f4f6,stroke:#4b5563,stroke-width:2px,color:#111827,font-weight:bold;
+    classDef resize fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d;
+    classDef conv fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a;
+    classDef block fill:#ffedd5,stroke:#ea580c,stroke-width:2px,color:#7c2d12,font-weight:bold;
+    classDef bottle fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#7f1d1d,font-weight:bold;
+    classDef op fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12,font-weight:bold;
+
+    subgraph Row1["Encoder & Bottleneck"]
+        direction LR
+        In["Input (LQ)<br/>3×36×36"]:::io
+        Unshuf["PixelUnshuffle (×4)<br/>48×9×9"]:::resize
+        Head["Head (Conv3×3 ×2)<br/>96×9×9"]:::conv
+        Enc["Encoder<br/>LargeKernelBlock ×6<br/>96×9×9"]:::block
+        Down["Downsample (s=2)<br/>192×4×4"]:::resize
+        Bot["Bottleneck<br/>LargeKernelBlock ×4<br/>192×4×4"]:::bottle
+
+        In --> Unshuf --> Head --> Enc --> Down --> Bot
+    end
+
+    subgraph Row2["Decoder & Gridless Tail"]
+        direction LR
+        Up["Upsample + Interp<br/>96×9×9"]:::resize
+        Cat(("©<br/>Concat")):::op
+        DecConv["Conv 1×1<br/>96×9×9"]:::conv
+        Dec["Decoder<br/>LargeKernelBlock ×6<br/>96×9×9"]:::block
+        TailUp["Nearest Interp (×4)<br/>96×36×36"]:::resize
+        Tail["Gridless Tail<br/>Conv3×3 ×2<br/>3×36×36"]:::conv
+        ResUp["Bilinear Interp (×4)<br/>3×144×144"]:::resize
+        BaseUp["Bilinear Interp (×4)<br/>3×144×144"]:::resize
+        Add(("⊕<br/>Add")):::op
+        Out["Output (SR)<br/>3×144×144"]:::io
+
+        Up --> Cat --> DecConv --> Dec --> TailUp --> Tail --> ResUp --> Add --> Out
+        BaseUp --> Add
+    end
+
+    Bot --> Up
+    Enc -- "U-Net Skip (96ch)" --> Cat
+    In -- "Global Skip" --> BaseUp
+```
 
 In the decoder skip connection, the Python conditional `if out.shape[2:] != s.shape[2:]:` is removed so that `F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)` always runs. This prevents shape mismatch errors caused by constant boolean folding during ONNX tracing when `dynamic_axes` is enabled.
 
