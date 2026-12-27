@@ -1,4 +1,8 @@
-# -*- coding: utf-8 -*-
+# Degradation pipeline utilities in this file are adapted from KAIR
+# (https://github.com/cszn/KAIR), Copyright (c) 2019 Kai Zhang,
+# licensed under the MIT License. See THIRD_PARTY_NOTICES.md for details.
+# Modifications: customized LQ degradation settings for 2x/4x super-resolution.
+
 import numpy as np
 import cv2
 import torch

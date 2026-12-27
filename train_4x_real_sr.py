@@ -1,3 +1,10 @@
+# FFD_NAF_U_Net_SR_X4: 4x Real-World Super-Resolution Model & Training Script
+#
+# Degradation pipeline utilities in this file are adapted from KAIR
+# (https://github.com/cszn/KAIR), Copyright (c) 2019 Kai Zhang,
+# licensed under the MIT License. See THIRD_PARTY_NOTICES.md for details.
+# Modifications: customized LQ degradation settings for 4x super-resolution.
+
 import os
 import sys
 

@@ -65,12 +65,11 @@ In the decoder skip connection, the Python conditional `if out.shape[2:] != s.sh
 
 ```text
 4x/
-├── train_4x_real_sr.py               # Model definition (FFD_NAF_U_Net_SR_X4)
-├── export_unet_x4_to_onnx.py         # ONNX export script (opset 14)
-├── verify_onnx_x4.py                 # PyTorch vs. ONNX Runtime numerical check
-├── test_openvino_fixed_no_patch.py   # OpenVINO CPU inference test
-├── checkpoints/                      # Trained weights (ignored by Git)
-└── realSR_df2k_s36k5_naf_unet_4x.onnx
+|--  train_4x_real_sr.py               # Model definition (FFD_NAF_U_Net_SR_X4)
+|--  export_unet_x4_to_onnx.py         # ONNX export script (opset 14)
+|--  verify_onnx_x4.py                 # PyTorch vs. ONNX Runtime numerical check
+`-- test_openvino_fixed_no_patch.py   # OpenVINO CPU inference test
+
 ```
 
 ## Setup
