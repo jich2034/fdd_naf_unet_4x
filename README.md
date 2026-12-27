@@ -17,6 +17,7 @@ Export and verification scripts for converting the PyTorch 4x super-resolution m
 
 ## Architecture
 
+### FFD_NAF_U_Net_SR_X4
 ```mermaid
 flowchart TB
     classDef io fill:#f3f4f6,stroke:#4b5563,stroke-width:2px,color:#111827,font-weight:bold;
@@ -60,6 +61,14 @@ flowchart TB
 ```
 
 In the decoder skip connection, the Python conditional `if out.shape[2:] != s.shape[2:]:` is removed so that `F.interpolate(out, size=s.shape[2:], mode="bilinear", align_corners=False)` always runs. This prevents shape mismatch errors caused by constant boolean folding during ONNX tracing when `dynamic_axes` is enabled.
+
+## Visual Comparison
+
+Evaluated with `realSR_df2k_s36k5_naf_unet_4x.onnx` on `test/face_13.png` (input size: `195 × 195`, output size: `780 × 780`, PSNR: `34.77 dB` vs. Bicubic 4x).
+
+| Input (LQ, `195 × 195`) | Output (U-Net SR 4x, `780 × 780`) |
+| :---: | :---: |
+| <img src="test/face_13.png" alt="LQ face_13" width="320" /> | <img src="test/face_13_SR4x.png" alt="SR 4x face_13" width="320" /> |
 
 ## Directory Structure
 
