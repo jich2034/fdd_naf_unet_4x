@@ -1,3 +1,4 @@
+# Compare multiple-of-8 reflect padding behavior for FFD_NAF_U_Net_SR_X4.
 import torch
 import torch.nn.functional as F
 

@@ -1,3 +1,4 @@
+# Test full-image OpenVINO CPU inference with multiple-of-16 padding (4x).
 import os
 import cv2
 import numpy as np

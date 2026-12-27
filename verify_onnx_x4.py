@@ -1,3 +1,4 @@
+# Verify numerical consistency between PyTorch and ONNX Runtime for FFD_NAF_U_Net_SR_X4.
 import os
 import numpy as np
 import onnxruntime as ort

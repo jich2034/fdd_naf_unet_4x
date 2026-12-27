@@ -121,3 +121,10 @@ python test_openvino_fixed_no_patch.py
 | :--- | :--- | :--- |
 | Intel Core i5-1235U | `2026.1.0` | `95.90 ms` |
 | Intel Core i5-8400 | `2026.1.0` | `142.09 ms` |
+
+## Pretrained ONNX Model
+
+Place `realSR_df2k_s36k5_naf_unet_4x.onnx` inside `4x/` before running verification or inference scripts.
+
+* **Google Drive (mirror)**: `https://drive.google.com/file/d/1O8gEDczTQbw7XzSmOS197SrRaVEIOXbE/view?usp=sharing`
+* **SHA-256**: `5db26a4ce4223de6e8d67f8a98ab13633762359ced5c124e9036cf04f294664d`
