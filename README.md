@@ -7,12 +7,15 @@ Export and verification scripts for converting the PyTorch 4x super-resolution m
 | Item | Value |
 | :--- | :--- |
 | Model class | `FFD_NAF_U_Net_SR_X4` (`in_channels=3`, `out_channels=3`, `features=96`) |
-| Scale factor | `4x` (e.g., `36x36` -> `144x144`, `256x256` -> `1024x1024`) |
-| Depthwise kernel size | `k=5` in `LargeKernelBlock` |
+| Scale factor | `4x` (e.g., `36x36` -> `144x144` during training; `40x40` -> `160x160` padded for inference) |
+| Stem / Tail | `PixelUnshuffle (×4)` + `head` (`48 -> 72 -> 96`, `96×9×9`) / `nearest ×4` + `tail` (`3×36×36`) + `bilinear ×4` residual (`3×144×144`) |
+| Bottleneck channels | `192` (`192×4×4` for a `36×36` input; `192×5×5` for a `40×40` input) |
+| Blocks per stage | `6` (encoder) / `4` (bottleneck) / `6` (decoder) `LargeKernelBlock`s |
+| Depthwise kernel size | `k=5` (`padding=2`) in `LargeKernelBlock` |
+| Normalization / Gating | `GroupNorm(num_groups=4)` (`LayerNorm2d`) + `SimpleGate` + Channel Attention |
 | Input / Output range | `float32`, `[0.0, 1.0]` (`torch.clamp` exported as ONNX `Clip`) |
 | Input / Output names | `input_img` / `output_img` (`NCHW`, dynamic `batch_size`, height, width) |
 | ONNX opset | `14` (`do_constant_folding=True`) |
-| Checkpoint | `checkpoints/naflk_sr_df2k36_final.pth` |
 | Exported ONNX | `realSR_df2k_s36k5_naf_unet_4x.onnx` |
 
 
@@ -188,3 +191,5 @@ Place `realSR_df2k_s36k5_naf_unet_4x.onnx` inside `4x/` before running verificat
 
 * Eirikur Agustsson and Radu Timofte, *"NTIRE 2017 Challenge on Single Image Super-Resolution: Dataset and Study,"* CVPR Workshops 2017 (DIV2K).
 * Bee Lim, Sanghyun Son, Heewon Kim, Seungjun Nah, and Kyoung Mu Lee, *"Enhanced Deep Residual Networks for Single Image Super-Resolution,"* CVPR Workshops 2017 (Flickr2K).
+* Liangyu Chen, Xiaojie Chu, Xiangyu Zhang, and Jian Sun, *"Simple Baselines for Image Restoration,"* ECCV 2022 (NAFNet, conceptual inspiration for `SimpleGate` and channel attention).
+* Olaf Ronneberger, Philipp Fischer, and Thomas Brox, *"U-Net: Convolutional Networks for Biomedical Image Segmentation,"* MICCAI 2015 (U-Net).
